@@ -1,0 +1,55 @@
+name: Runner and SDK diagnostics
+
+on:
+  push:
+    branches: ['codex/pr-build-*']
+    paths: ['.github/workflows/runner-diagnostics.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [xcode-27, macos-26]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 10
+    steps:
+      - name: Report Xcode and iOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          {
+            echo '### Runner environment'
+            echo '```text'
+            echo "Image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            sw_vers
+            uname -m
+            xcodebuild -version
+            echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "iOS SDK build: $(xcrun --sdk iphoneos --show-sdk-build-version)"
+            echo "iOS SDK path: $sdk"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if printf '#include <sys/resource.h>\nint probe(struct rusage_info_v6 *p) { return (int)p->ri_page_wait_time_mach; }\n' | \
+             xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -isysroot "$sdk" -x c -fsyntax-only - >/tmp/madeira-sdk-probe.log 2>&1; then
+            echo 'Madeira required SDK field: available' | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Madeira required SDK field: unavailable' | tee -a "$GITHUB_STEP_SUMMARY"
+            cat /tmp/madeira-sdk-probe.log
+          fi
+
+  linux_control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Confirm Actions scheduling
+        run: |
+          echo "Linux runner started: $RUNNER_NAME"
+          echo "### Linux control" >> "$GITHUB_STEP_SUMMARY"
+          echo "Runner assigned: $RUNNER_NAME" >> "$GITHUB_STEP_SUMMARY"

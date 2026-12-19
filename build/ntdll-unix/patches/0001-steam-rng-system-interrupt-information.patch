@@ -1,0 +1,66 @@
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 282ef39..2c314a3 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -1621,7 +1621,13 @@ static void read_dev_urandom( void *buf, ULONG len )
+ 
+ static void get_random( void *buf, ULONG len )
+ {
+-#ifdef HAVE_GETRANDOM
++#ifdef __APPLE__
++    /* Madeira steam-rng: arc4random_buf cannot fail and needs no descriptor.
++     * read_dev_urandom silently leaves the buffer as it was when /dev/urandom
++     * cannot be opened or read (descriptor pressure, sandbox), while
++     * NtQuerySystemInformation still reports success. */
++    arc4random_buf( buf, len );
++#elif defined(HAVE_GETRANDOM)
+     int ret;
+     do
+     {
+@@ -3617,13 +3623,45 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
+ 
+     case SystemInterruptInformation: /* 23 */
+     {
+-        len = peb->NumberOfProcessors * sizeof(SYSTEM_INTERRUPT_INFORMATION);
++        /* Madeira steam-rng: this class is how cryptbase gets its random bytes
++         * (RtlGenRandom, and through it BCryptGenRandom and ProcessPrng). The
++         * caller sizes the buffer from its own PEB->NumberOfProcessors; the
++         * check below used the session global `peb`, which in Madeira can be a
++         * different PEB (pseudo-process children get cloned PEBs, the global
++         * drifts to the newest child) with a different count, e.g. after a
++         * per-game "CPU cores reported" override. A smaller buffer made every
++         * RtlGenRandom in the process fail, and Steam's tier0 exits on that
++         * ("bRtlGenRandomOK"). Size from the calling thread's PEB, and fill a
++         * shorter but whole-entry buffer instead of failing it. */
++        static int steam_rng_logged;
++        PEB *cur_peb = NtCurrentTeb() ? NtCurrentTeb()->Peb : NULL;
++        ULONG cpus = cur_peb && cur_peb->NumberOfProcessors ? cur_peb->NumberOfProcessors
++                                                             : peb->NumberOfProcessors;
++        if (!cpus) cpus = 1;
++        len = cpus * sizeof(SYSTEM_INTERRUPT_INFORMATION);
+         if (size >= len)
+         {
+             if (!info) ret = STATUS_ACCESS_VIOLATION;
+             else get_random( info, len );
+         }
++        else if (info && size >= sizeof(SYSTEM_INTERRUPT_INFORMATION))
++        {
++            len = size - size % sizeof(SYSTEM_INTERRUPT_INFORMATION);
++            get_random( info, len );
++        }
+         else ret = STATUS_INFO_LENGTH_MISMATCH;
++        if (!steam_rng_logged && (size < cpus * sizeof(SYSTEM_INTERRUPT_INFORMATION) ||
++                                  (cur_peb && cur_peb != peb &&
++                                   cur_peb->NumberOfProcessors != peb->NumberOfProcessors)))
++        {
++            steam_rng_logged = 1;
++            fprintf( stderr, "[steam-rng] SystemInterruptInformation size=%u wanted=%u filled=%u status=%08x "
++                     "thread PEB %p reports %u, session peb %p reports %u\n",
++                     (unsigned)size, (unsigned)(cpus * sizeof(SYSTEM_INTERRUPT_INFORMATION)),
++                     ret ? 0u : (unsigned)len, ret, (void *)cur_peb,
++                     cur_peb ? (unsigned)cur_peb->NumberOfProcessors : 0u,
++                     (void *)peb, (unsigned)peb->NumberOfProcessors );
++        }
+         break;
+     }
+ 

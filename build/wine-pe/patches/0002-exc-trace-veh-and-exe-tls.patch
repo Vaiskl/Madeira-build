@@ -1,0 +1,125 @@
+diff --git a/dlls/ntdll/exception.c b/dlls/ntdll/exception.c
+index e90eb01..4e901b6 100644
+--- a/dlls/ntdll/exception.c
++++ b/dlls/ntdll/exception.c
+@@ -99,6 +99,27 @@ static const char *debugstr_exception_code( DWORD code )
+ }
+ 
+ 
++
++/* iOS-Madeira [exc-trace]: MADEIRA_EXC_TRACE=1 logs vectored-handler
++ * registration and, for every exception other than an access violation, the
++ * dispatch and each vectored handler's answer (capped). An anti-tamper trap
++ * (an invalid opcode its own handler is meant to catch) shows here as: who
++ * registered a handler, whether it was asked, and what it returned. Off: one
++ * environment read, nothing logged. */
++static int exc_trace_on(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        UNICODE_STRING nm, val;
++        WCHAR buf[8];
++        RtlInitUnicodeString( &nm, L"MADEIRA_EXC_TRACE" );
++        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
++        on = (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length && buf[0] == '1');
++    }
++    return on;
++}
++
+ static VECTORED_HANDLER *add_vectored_handler( LIST_ENTRY *handler_list, ULONG first,
+                                                PVECTORED_EXCEPTION_HANDLER func )
+ {
+@@ -207,7 +228,20 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
+          * 0xf8 an ARM64_NT_CONTEXT holds Lr, and at Rsp's 0x98 it holds X19). */
+         CONTEXT veh_saved = *context;
+ #endif
++        if (rec->ExceptionCode != STATUS_ACCESS_VIOLATION && exc_trace_on())
++        {
++            static LONG xt_call;
++            if (InterlockedIncrement( &xt_call ) <= 64)
++                ERR( "[exc-trace] veh call %p code=%08lx at %p\n", func, rec->ExceptionCode, rec->ExceptionAddress );
++        }
+         ret = func( &except_ptrs );
++        if (rec->ExceptionCode != STATUS_ACCESS_VIOLATION && exc_trace_on())
++        {
++            static LONG xt_ret;
++            if (InterlockedIncrement( &xt_ret ) <= 64)
++                ERR( "[exc-trace] veh %p returned %ld (-1 = continue execution) code=%08lx\n",
++                     func, ret, rec->ExceptionCode );
++        }
+ #ifdef __arm64ec__
+         if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
+         {
+@@ -431,6 +465,20 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
+         for (;;) NtTerminateThread( GetCurrentThread(), STATUS_STACK_BUFFER_OVERRUN );
+     }
+ 
++    if (rec->ExceptionCode != STATUS_ACCESS_VIOLATION && exc_trace_on())
++    {
++        static LONG xt_disp;
++        if (InterlockedIncrement( &xt_disp ) <= 64)
++        {
++            BOOL empty;
++            RtlEnterCriticalSection( &vectored_handlers_section );
++            empty = IsListEmpty( &vectored_exception_handlers );
++            RtlLeaveCriticalSection( &vectored_handlers_section );
++            ERR( "[exc-trace] dispatch code=%08lx flags=%lx at %p tid=%04lx, %s\n",
++                 rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress, GetCurrentThreadId(),
++                 empty ? "NO vectored handler registered" : "vectored handlers registered" );
++        }
++    }
+     if (call_vectored_handlers( rec, context ) == EXCEPTION_CONTINUE_EXECUTION)
+         NtContinue( context, FALSE );
+ 
+@@ -551,6 +599,13 @@ ULONG WINAPI RtlRemoveVectoredContinueHandler( PVOID handler )
+  */
+ PVOID WINAPI DECLSPEC_HOTPATCH RtlAddVectoredExceptionHandler( ULONG first, PVECTORED_EXCEPTION_HANDLER func )
+ {
++    if (exc_trace_on())
++    {
++        static LONG xt_add;
++        if (InterlockedIncrement( &xt_add ) <= 64)
++            ERR( "[exc-trace] veh added %p first=%lu caller=%p tid=%04lx\n", func, first,
++                 __builtin_return_address(0), GetCurrentThreadId() );
++    }
+     return add_vectored_handler( &vectored_exception_handlers, first, func );
+ }
+ 
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index f9f412b..aca118e 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -2092,6 +2092,15 @@ static void call_tls_callbacks( HMODULE module, UINT reason )
+ 
+     for (callback = (const PIMAGE_TLS_CALLBACK *)dir->AddressOfCallBacks; *callback; callback++)
+     {
++        /* iOS-Madeira [exc-trace]: the [tls-life] lines above stop after 24 modules,
++         * before a game's own executable runs its callbacks. The main executable's
++         * process-attach callbacks are always logged one by one; an anti-tamper
++         * stage that unpacks code before the entry point runs here. */
++        BOOL is_exe = (module == NtCurrentTeb()->Peb->ImageBaseAddress && reason == DLL_PROCESS_ATTACH);
++
++        if (is_exe)
++            ERR( "[tls-exe] calling %p (exe+0x%lx) module=%p\n", *callback,
++                 (unsigned long)((ULONG_PTR)*callback - (ULONG_PTR)module), module );
+         TRACE_(relay)("\1Call TLS callback (proc=%p,module=%p,reason=%s,reserved=0)\n",
+                       *callback, module, reason_names[reason] );
+         __TRY
+@@ -2100,11 +2109,16 @@ static void call_tls_callbacks( HMODULE module, UINT reason )
+         }
+         __EXCEPT_ALL
+         {
++            /* Windows does not swallow this; say so instead of silently skipping
++             * the module's remaining callbacks. */
++            ERR( "[tls-exe] exception %08lx in TLS callback %p module=%p reason=%u: the remaining callbacks "
++                 "of this module are skipped\n", GetExceptionCode(), *callback, module, reason );
+             TRACE_(relay)("\1exception %08lx in TLS callback (proc=%p,module=%p,reason=%s,reserved=0)\n",
+                           GetExceptionCode(), callback, module, reason_names[reason] );
+             return;
+         }
+         __ENDTRY
++        if (is_exe) ERR( "[tls-exe] returned from %p\n", *callback );
+         TRACE_(relay)("\1Ret  TLS callback (proc=%p,module=%p,reason=%s,reserved=0)\n",
+                       *callback, module, reason_names[reason] );
+     }
