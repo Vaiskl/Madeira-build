@@ -302,3 +302,14 @@ an inlined `ptr & ~(1 GB - 1)`, i.e. `and r64, 0xffffffffc0000000`, which no pro
 and `shl`/`shr r64, 30` is logged and rewritten to its 512 MB form. `ue-binned3-512-dump` (default 1)
 writes the same window to the log as hex (`[b3-dump]`), so the functions can be disassembled off the
 device if something else remains.
+
+## Build #16 on device: the 12th site
+
+`masks: 0` (no 1 GB mask or shift by 30 in the allocator), and the same "unrecognized small block".
+The `[b3-dump]` of the relocated build (0x131bc10..0x1321c3a, after the 11 writes) has exactly one
+`0x7fffffff` left: `ba ff ff ff 7f` at `0x131f18d` (verified build `0x131e92d`), inside the
+free-bundles function `0x131e6a0`. That function loads `edx = 0x7fffffff` before its loop (site
+`0x131e6f0`) and reloads it at the bottom of the loop before jumping back to the `bsr` at the top. The
+probe only took a constant that a `bsr` *follows*, so it missed the reload: the first block of a
+freed bundle went to the 512 MB pool, every later one to the 1 GB pool. Added as the 12th site; it
+lies inside the verified range `0x131e6a0+0x2c7`, and the rigid relocation pattern now spans it.

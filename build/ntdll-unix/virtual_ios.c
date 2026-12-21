@@ -26198,7 +26198,7 @@ static void ios_fft_arena_patch( char *base, const IMAGE_NT_HEADERS *nt, const I
  *   - every page holding a site can be made writable.
  * Only then is every site written; otherwise none is, and the reason is logged.
  *
- * ios_b3_builds lists one build: Subliminal-Win64-Shipping.exe, 11 sites read
+ * ios_b3_builds lists one build: Subliminal-Win64-Shipping.exe, 11 sites read (12 since build #16, see 0x131e92d)
  * from its own code (docs/compatibility/subliminal-binned3-512.md). In that
  * build the arena total is lea r,[x+x*2]; shl r,4 of the stride, so it halves
  * with it and no shift changes. Never copy offsets from another game or
@@ -26271,6 +26271,16 @@ static const struct ios_b3_site ios_b3_subliminal_sites[] =
       "free (leaf, no .pdata): (p - base) >> shift" },
     { 0x131e6f0, 5, { 0xba,0xff,0xff,0xff,0x7f }, { 0xba,0xff,0xff,0xff,0x3f },
       "free bundles: ptr->pool and pool base" },
+    /* Build #16 on device, found in the [b3-dump] of the relocated build: the
+     * free-bundles loop in 0x131e6a0 sets edx = 0x7fffffff before its first pass
+     * (the site above) and reloads it at the bottom of the loop, at 0x131e92d,
+     * before jumping back to the bsr. The probe looked for the constant *followed*
+     * by a bsr, so the reload (whose bsr is behind it) was missed: the first block
+     * of a bundle was freed at 512 MB pools and every later one at 1 GB, which is
+     * "Attempt to free an unrecognized small block 0x7660031BA0" (pool 3 at
+     * 512 MB, pool 1 at 1 GB). It is the only 0x7fffffff left in the 24 KB dump. */
+    { 0x131e92d, 5, { 0xba,0xff,0xff,0xff,0x7f }, { 0xba,0xff,0xff,0xff,0x3f },
+      "free bundles: loop reload of the stride constant" },
     { 0x131ed6d, 6, { 0x41,0xbb,0xff,0xff,0xff,0x7f }, { 0x41,0xbb,0xff,0xff,0xff,0x3f },
       "allocation size: ptr->pool" },
     { 0x13200f6, 5, { 0xb8,0xff,0xff,0xff,0x7f }, { 0xb8,0xff,0xff,0xff,0x3f },
@@ -39234,31 +39244,41 @@ NTSTATUS WINAPI NtResetWriteWatch( HANDLE process, PVOID base, SIZE_T size )
  *             NtReadVirtualMemory   (NTDLL.@)
  *             ZwReadVirtualMemory   (NTDLL.@)
  */
-/* [self-vm] (madeira.cfg self-vm-write, default 1): a real handle to the calling
- * process itself (OpenProcess(GetCurrentProcessId()), DuplicateHandle of the
- * pseudo handle) is served in-process for NtReadVirtualMemory and
- * NtWriteVirtualMemory, as the pseudo handle already was for reads. The server
- * route has no way into an iOS process and answers c0000022, where Windows and
- * Wine on Linux (/proc/pid/mem) succeed. Build #15 on device: Forza Horizon 5
- * allocates a fresh RW page right after its TLS callbacks and writes 0x5c bytes
- * into it through a real handle to itself; the write failed with c0000022 and the
- * game then ran into the 5 invalid bytes at exe+0x57331d8 that its start-up was
- * evidently meant to overwrite (WriteProcessMemory makes code pages writable
- * itself, through NtProtectVirtualMemory, before it calls NtWriteVirtualMemory).
+/* [self-vm] (madeira.cfg self-vm-write, default 1): NtReadVirtualMemory and
+ * NtWriteVirtualMemory through a real process handle are served in-process when
+ * the target shares this iOS process's address space: the calling process itself,
+ * or any other 64-bit (non-WoW64) Madeira pseudo-process, since every Windows
+ * process here is a pseudo-process of the one iOS process and a 64-bit address
+ * means the same memory in all of them. The server route has no way into an iOS
+ * process and answers c0000022, where Windows and Wine on Linux (/proc/pid/mem)
+ * succeed. A 32-bit target keeps the server route (its addresses live in its own
+ * 4 GB window).
+ *
+ * Build #15/#16 on device: Forza Horizon 5's main thread allocates a fresh RW
+ * page right after its TLS callbacks, and Steam (thread "CJobMgr::m_WorkThreadPool",
+ * in the Dock process that created the game) writes 0x5c bytes into it through
+ * its handle to the game: c0000022. The game then runs into the 5 invalid bytes
+ * at exe+0x57331d8 that its start-up was evidently waiting for that hand-off to
+ * arm. #16 only served the calling process itself, so the write still failed.
  * 0 = every real handle goes to the server, as before. */
 static BOOL ios_vm_handle_is_self( HANDLE process )
 {
     static int on = -1;
     PROCESS_BASIC_INFORMATION pbi;
+    ULONG_PTR wow64 = 0;
 
     if (process == GetCurrentProcess()) return TRUE;
-    if (on < 0) on = madeira_cfg_bool( "self-vm-write", 1 );   /* [self-vm]: 1 = a real handle to this process reads and writes its memory in-process */
+    if (on < 0) on = madeira_cfg_bool( "self-vm-write", 1 );   /* [self-vm]: 1 = a handle to this or another 64-bit pseudo-process reads and writes memory in-process */
     if (!on) return FALSE;
     /* compare_objects needs no access right on the handle; a handle opened with
      * PROCESS_VM_WRITE alone cannot be queried for its process id. */
     if (NtCompareObjects( process, GetCurrentProcess() ) == STATUS_SUCCESS) return TRUE;
-    if (NtQueryInformationProcess( process, ProcessBasicInformation, &pbi, sizeof(pbi), NULL )) return FALSE;
-    return pbi.UniqueProcessId == (ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess;
+    if (!NtQueryInformationProcess( process, ProcessBasicInformation, &pbi, sizeof(pbi), NULL ) &&
+        pbi.UniqueProcessId == (ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess)
+        return TRUE;
+    /* Another pseudo-process: in this address space only if it is 64-bit. */
+    if (NtQueryInformationProcess( process, ProcessWow64Information, &wow64, sizeof(wow64), NULL )) return FALSE;
+    return !wow64;
 }
 
 NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buffer,
