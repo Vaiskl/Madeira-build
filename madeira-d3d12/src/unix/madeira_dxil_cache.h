@@ -159,6 +159,8 @@ static inline void mad_dxc_key(const struct madeira_ir_convert_args *a,
     mad_dxc_hu32(&s, a->gpu_family);
     mad_dxc_hstr(&s, (const char *)(uintptr_t)a->os_version, 32);
 
+    /* [dxil-dual-source]: the only pixel-stage PSO fact the DXIL path uses */
+    mad_dxc_hu32(&s, (a->ps_valid && (a->ps_flags & MADEIRA_IR_PS_DUAL_SOURCE_BLEND)) ? 1u : 0u);
     mad_dxc_hu32(&s, a->gs_emulation ? 1u : 0u);
     if (a->gs_emulation) {   /* ml927: only read under emulation */
         const struct madeira_ir_input_layout *L = (const struct madeira_ir_input_layout *)(uintptr_t)a->layout;

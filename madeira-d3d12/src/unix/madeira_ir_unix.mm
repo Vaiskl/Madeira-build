@@ -81,6 +81,7 @@
  * hull/domain shader then reports no tessellation numbers and its pipeline
  * stays a placeholder. */
 #define IR_OPT_FUNC_LIST(X) \
+    X(IRCompilerSetDualSourceBlendingConfiguration) \
     X(IRShaderReflectionCopyHullInfo) \
     X(IRShaderReflectionReleaseHullInfo) \
     X(IRShaderReflectionCopyDomainInfo) \
@@ -1920,6 +1921,20 @@ extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
         if (a->layout) g_ir.IRCompilerSetStageInGenerationMode(compiler, IRStageInCodeGenerationModeUseSeparateStageInFunction);
     }
 
+    /* [dxil-dual-source]: the sm5/dxbc backend has compiled a pixel shader for
+     * dual-source blending since ml1023 (ps.dual_source_blending); the DXIL path
+     * never told the Metal Shader Converter, whose default leaves the second
+     * output out, so Metal refused the pipeline: "Fragment shader does not
+     * write to render target color(0), index(1) that is required for blending"
+     * (The Complex: Expedition, build #16 on device, MainVS/MainPS). The setting
+     * is reset by the converter after each compilation. */
+    if (a->ps_valid && (a->ps_flags & MADEIRA_IR_PS_DUAL_SOURCE_BLEND) &&
+        g_ir.IRCompilerSetDualSourceBlendingConfiguration) {
+        static int said_dual;
+        g_ir.IRCompilerSetDualSourceBlendingConfiguration(compiler, IRDualSourceBlendingConfigurationForceEnabled);
+        if (said_dual++ < 4)
+            dprintf(2, "[madeira-ir] dxil-dual-source: pixel shader compiled with dual-source blending forced on\n");
+    }
     output = g_ir.IRCompilerAllocCompileAndLink(compiler, (entry && entry[0]) ? entry : NULL,
                                                 input, &err);
     if (!output) {

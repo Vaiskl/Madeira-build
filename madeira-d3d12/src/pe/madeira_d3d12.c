@@ -6217,8 +6217,43 @@ static obj_handle_t mad_pso_realize(struct mad_pso *p) {
         if (!p->lz || mad_lzlib_restore(p))   /* madeira-bcd pso-lazy-libs: the libraries come back first */
             built = p->has_vd ? MTLDevice_newRenderPipelineStateVD(p->device_handle, &p->rp, &p->vd, &err)
                               : MTLDevice_newRenderPipelineState(p->device_handle, &p->rp, &err);
-        if (built) { MemoryBarrier(); p->rps = built; }   /* pso-async: draws on other threads read rps without the lock */
         if (err) mad_log_nserror(p->vs_name, err);
+        /* [pso-dual-fallback] (madeira.cfg pso-dual-fallback, default 1): Metal
+         * refuses a pipeline whose blend names SOURCE1 when the fragment
+         * function writes no color(0) index(1) ("Fragment shader does not write
+         * to render target color(0), index(1) that is required for blending").
+         * D3D12 accepts it, and an unwritten second output reads as zero on the
+         * GPUs games are tested on. The Complex: Expedition (UE 5, build #16 on
+         * device) lost one MainVS/MainPS pipeline this way and every draw that
+         * used it. Retry once with SOURCE1 read as zero (Source1 -> Zero,
+         * OneMinusSource1 -> One) instead of skipping its draws. */
+        if (!built && mad_cfg_int_pe("pso-dual-fallback", 1)) {
+            UINT i, changed = 0;
+#define MAD_DUAL_ZERO(f) do { \
+                if ((f) == WMTBlendFactorSource1Color || (f) == WMTBlendFactorSource1Alpha) { (f) = WMTBlendFactorZero; changed++; } \
+                else if ((f) == WMTBlendFactorOneMinusSource1Color || (f) == WMTBlendFactorOneMinusSource1Alpha) { (f) = WMTBlendFactorOne; changed++; } \
+            } while (0)
+            for (i = 0; i < 8; i++) {
+                MAD_DUAL_ZERO(p->rp.colors[i].src_rgb_blend_factor);
+                MAD_DUAL_ZERO(p->rp.colors[i].dst_rgb_blend_factor);
+                MAD_DUAL_ZERO(p->rp.colors[i].src_alpha_blend_factor);
+                MAD_DUAL_ZERO(p->rp.colors[i].dst_alpha_blend_factor);
+            }
+#undef MAD_DUAL_ZERO
+            if (changed) {
+                obj_handle_t err2 = 0;
+                built = p->has_vd ? MTLDevice_newRenderPipelineStateVD(p->device_handle, &p->rp, &p->vd, &err2)
+                                  : MTLDevice_newRenderPipelineState(p->device_handle, &p->rp, &err2);
+                {
+                    static LONG said_df;
+                    if (InterlockedIncrement(&said_df) <= 16)
+                        d3d12_log("[madeira-d3d12] pso-dual-fallback: vs '%s' ps '%s': %u SOURCE1 blend factor(s) read as zero, "
+                                  "retry %s\n", p->vs_name, p->ps_name, changed, built ? "built" : "still refused");
+                }
+                if (err2 && !built) mad_log_nserror(p->vs_name, err2);
+            }
+        }
+        if (built) { MemoryBarrier(); p->rps = built; }   /* pso-async: draws on other threads read rps without the lock */
         InterlockedExchangeAdd64(&g_pt_realize, mad_qpc() - t0); InterlockedIncrement(&g_pn_realize);
         if (p->rps) {
             LONG n = InterlockedIncrement(&g_pso_lazy_built);
