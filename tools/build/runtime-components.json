@@ -76,7 +76,9 @@
       "licenses/LuaJIT-MIT.txt",
       "arm64ec-windows/wineios.drv",
       "arm64ec-windows/tftrace-x64.dll",
-      "arm64ec-windows/gamingtcui.dll"
+      "arm64ec-windows/gamingtcui.dll",
+      "arm64ec-windows/msmpeg2vdec.dll",
+      "arm64ec-windows/mfplay.dll"
     ],
     "prebuilt": [
       "aarch64-windows/child-test.exe",

@@ -26,9 +26,10 @@ Foundation source) is refused as before unless `MADEIRA_WG_64BIT=1`.
 
 | File | What it is |
 |---|---|
-| `build/ntdll-unix/winegstreamer_unixlib_ios.c` | Both unix call tables (entry for entry with `dlls/winegstreamer/unixlib.h`), the wow64 thunks, and the `wg_transform` subset `wma_decoder.c` uses, on libavcodec: WMA v1/v2/Pro/Lossless and XMA1/2 only. Other transforms (AAC, H.264, WMV, resampler, colour converter) are refused at create, and `wg_muxer` returns `STATUS_NOT_IMPLEMENTED`. |
+| `build/ntdll-unix/winegstreamer_unixlib_ios.c` | Both unix call tables (entry for entry with `dlls/winegstreamer/unixlib.h`), the wow64 thunks, and the `wg_transform` subset `wma_decoder.c` uses, on libavcodec: WMA v1/v2/Pro/Lossless and XMA1/2, plus H.264 video for 64-bit callers (next row). Other transforms (AAC, WMV, resampler, colour converter) are refused at create, and `wg_muxer` returns `STATUS_NOT_IMPLEMENTED`. |
 | `build/ntdll-unix/wg_parser_av_ios.c` | The `wg_parser` core, `#include`d by the file above: the PE read thread's pull protocol as an AVIOContext, libavformat demux (mp3, wav, mov), MPEG audio / PCM decode through libavcodec + libswresample, a packet queue, B-frame reordering, keyframe seek with exact trim, and conversion to the formats `quartz_parser.c` / `media_source.c` ask for. |
 | `build/ntdll-unix/wg_parser_apple_ios.c` | H.264/HEVC on VideoToolbox (NV12 out) and AAC on an AudioToolbox AudioConverter (float PCM out). Its own translation unit with no Wine or FFmpeg header. |
+| `build/ntdll-unix/wg_transform_h264_ios.c` | The H.264 `wg_transform` behind the Microsoft H.264 decoder MFT (`CLSID_CMSH264DecoderMFT`: `msmpeg2vdec.dll`, now in the ARM64EC farm, creates winegstreamer's `wg_h264_decoder`). Unreal's ElectraPlayer feeds it Annex-B access units itself, so without it every video surface stayed white (The Complex: Expedition). Splits NAL units, builds the avcC from the in-band SPS/PPS, decodes on the VideoToolbox backend above, holds pictures for B-frame reordering (none for Baseline, 4 otherwise) and hands them out in presentation order as NV12, I420/IYUV or YV12, 16-aligned like Windows' decoder (1920x1088 with a 1920x1080 display aperture, announced with one `MF_E_TRANSFORM_STREAM_CHANGE`). 64-bit processes only: the wow64 thunks still go straight to the WMA transform. |
 | `build/ntdll-unix/wg_parser_backend_ios.h` | The contract between the core and a decoder backend; plain C types only, so the host test can supply stub backends. |
 | `build/ffmpeg/build.sh` | FFmpeg 7.1.5, pinned by SHA-256, LGPL-only configuration. |
 
@@ -54,10 +55,11 @@ Environment variables (`env.NAME = value` in `madeira.cfg`):
 | `MADEIRA_WG_PARSER` | on | `0`: `wg_parser_create` returns `STATUS_NOT_IMPLEMENTED` again, as before this series; quartz and the MF source then fail the way they did. The WMA decoder is unaffected. |
 | `MADEIRA_WG_VIDEO` | on | `0`: MP3/WAV only; an MP4/MOV is refused at connect. |
 | `MADEIRA_WG_VIDEO_FORMAT` | `nv12` | Native format a video stream reports: `nv12`, `i420`, `yv12`, `yuy2`, `rgb32`, `argb32` or `abgr32`. |
+| `MADEIRA_WG_H264` | on | `0`: the H.264 decoder MFT is refused at create again (Media Foundation video stays undecoded, as before). |
 | `MADEIRA_WMA_SEARCH` | on | `0`: keep the WMA v1/v2 decoder at the bit rate and flags it opened with; no search over other candidates when a bit-reservoir stream fails. A packet that fails is concealed with silence of its length and the next one is decoded as usual. (An xWMA stream still opens at the rate libavformat's xWMA table normalises to.) |
 | `MADEIRA_WMA_DUMP` | off | Set: write each WMA decoder's input to `wma-dump-<n>.bin` in the Documents folder, for reproducing a decode failure on a host. |
 
-Log tags: `[wma]` for the decoder, `[wg-parser]` for the parser; both are
+Log tags: `[wma]` for the decoder, `[wg-parser]` for the parser, `[h264t]` for the H.264 transform (48 lines); both are
 rate-limited per process (`MADEIRA_DIAG=1` lifts the `[wma]` cap).
 
 ## Tests
@@ -67,6 +69,10 @@ rate-limited per process (`MADEIRA_DIAG=1` lifts the `[wma]` cap).
   builds a host FFmpeg from the same tarball and runs the parser core under
   ASan/UBSan against MP3, MPEG layer II, WAV and synthetic MP4 (stub video and
   AAC backends).
+- `tests/host/check-wg-h264.py` (Linux or macOS): builds the H.264 transform
+  with a stub decoder under ASan/UBSan and checks NAL splitting, avcC,
+  reordering, the aligned stream change, NV12/I420 copies, drain/flush and
+  the kill switch; and that `msmpeg2vdec` ships in the farm.
 - `tests/host/check-wma-decoder.py` (Linux or macOS, needs a configured
   Wine tree for the generated headers): compiles the production
   `winegstreamer_unixlib_ios.c` under ASan/UBSan against a host FFmpeg built

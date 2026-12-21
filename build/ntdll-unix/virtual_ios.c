@@ -26646,6 +26646,170 @@ static void ios_b3_masks( char *base, SIZE_T total_size, const struct ios_b3_bui
     }
 }
 
+/* [binned3-auto] (madeira.cfg ue-binned3-auto, default 1): the same 1 GB ->
+ * 512 MB change for ANY Unreal Engine 5 executable that is not listed above.
+ *
+ * Why every UE 5 game needs it here: FMallocBinned3 (UE 5.4+ on Windows)
+ * reserves 48 pools x 1 GB = 48 GB in one piece. Every Windows process here
+ * lives in [0x70,0x80)G, where the largest free run is 32 GB, so the reserve
+ * fails with c0000017 and the game stops before its first frame. Epic's own
+ * USE_512MB_MAX_MEMORY_PER_BLOCK_SIZE layout (24 GB) fits.
+ *
+ * How the sites are found without a per-game table (Subliminal's 12 verified
+ * sites are the model; build #16's dump of its allocator showed that inside
+ * those functions every `mov r32, 0x7fffffff` is the stride constant):
+ *   1. the UTF-16 string L"FMallocBinned3 Attempt to free an unrecognized small
+ *      block" in a data section; no string, no patch;
+ *   2. its RIP-relative lea references in the code (FreeExternal and friends);
+ *      the allocator's functions are one object file, so they sit together;
+ *   3. inside +-24 KB of those references, every `mov r32, 0x7fffffff` (B8+r,
+ *      41 B8+r) whose register is the source of a bsr/lzcnt within 1 KB before
+ *      it (a loop reload, Subliminal's 12th site) or 256 bytes after it (the
+ *      first pass) -- the `1 << bsr(0x7fffffff)` stride idiom;
+ *   4. nothing is written unless 6 to 32 sites qualify and no other encoding of
+ *      the constant (mov r64, imm32) feeds a bsr in that window, so a layout the
+ *      scan does not understand is left alone instead of half-patched.
+ * The game files are not changed; ue-binned3-auto = 0 turns it off. */
+static unsigned int ios_b3_auto_find( const unsigned char *base, SIZE_T total_size,
+                                      const IMAGE_SECTION_HEADER *sec, unsigned int nsec,
+                                      struct ios_b3_site *out, unsigned int max,
+                                      unsigned int *xref_out, const char **why )
+{
+    static const char text[] = "FMallocBinned3 Attempt to free an unrecognized small block";
+    unsigned char needle[2 * sizeof(text)];
+    unsigned int nlen = 2 * (sizeof(text) - 1), i, k, n = 0, nx = 0, str_rva = 0;
+    unsigned int xref[8], lo, hi, code_lo = 0, code_hi = 0;
+
+    for (i = 0; i < sizeof(text) - 1; i++) { needle[2 * i] = (unsigned char)text[i]; needle[2 * i + 1] = 0; }
+    *why = NULL; *xref_out = 0;
+
+    /* 1: the string, in a section that is not executable */
+    for (k = 0; k < nsec && !str_rva; k++)
+    {
+        unsigned int va = sec[k].VirtualAddress;
+        unsigned int len = sec[k].Misc.VirtualSize < sec[k].SizeOfRawData ? sec[k].Misc.VirtualSize : sec[k].SizeOfRawData;
+        const unsigned char *p;
+        if (sec[k].Characteristics & 0x20000000 /* IMAGE_SCN_MEM_EXECUTE */) continue;
+        if (va >= total_size || len < nlen) continue;
+        if (len > total_size - va) len = (unsigned int)(total_size - va);
+        p = base + va;
+        for (i = 0; i + nlen <= len; i += 2)
+            if (p[i] == 'F' && p[i + 2] == 'M' && !memcmp( p + i, needle, nlen )) { str_rva = va + i; break; }
+    }
+    if (!str_rva) { *why = "no FMallocBinned3 in this executable"; return 0; }
+
+    /* 2: lea r64, [rip + disp32] that lands on it */
+    for (k = 0; k < nsec; k++)
+    {
+        unsigned int va = sec[k].VirtualAddress;
+        unsigned int len = sec[k].Misc.VirtualSize < sec[k].SizeOfRawData ? sec[k].Misc.VirtualSize : sec[k].SizeOfRawData;
+        const unsigned char *p;
+        if (!(sec[k].Characteristics & 0x20000000)) continue;
+        if (va >= total_size || len < 8) continue;
+        if (len > total_size - va) len = (unsigned int)(total_size - va);
+        p = base + va;
+        for (i = 0; i + 7 <= len && nx < 8; i++)
+        {
+            int disp;
+            if ((p[i] != 0x48 && p[i] != 0x4c) || p[i + 1] != 0x8d || (p[i + 2] & 0xc7) != 0x05) continue;
+            memcpy( &disp, p + i + 3, 4 );
+            if ((long long)va + i + 7 + disp != (long long)str_rva) continue;
+            if (!nx) { code_lo = va; code_hi = va + len; }
+            else if (va != code_lo) continue;   /* every reference in one code section */
+            xref[nx++] = va + i;
+        }
+    }
+    if (!nx) { *why = "FMallocBinned3 is linked in but its free check has no reference in the code"; return 0; }
+    lo = xref[0]; hi = xref[0];
+    for (i = 1; i < nx; i++) { if (xref[i] < lo) lo = xref[i]; if (xref[i] > hi) hi = xref[i]; }
+    *xref_out = lo;
+    if (hi - lo > 0x20000) { *why = "the references to its free check are spread too far apart"; return 0; }
+    lo = lo > code_lo + 0x6000 ? lo - 0x6000 : code_lo;
+    hi = hi + 0x6000 < code_hi ? hi + 0x6000 : code_hi;
+
+    /* 3 + 4: the stride constants */
+    for (i = lo; i + 6 <= hi; i++)
+    {
+        const unsigned char *p = base + i;
+        unsigned int len = 0;
+        int reg, fed;
+        size_t back;
+
+        if ((p[0] == 0x48 || p[0] == 0x49) && p[1] == 0xc7 && (p[2] & 0xf8) == 0xc0 &&
+            i + 7 <= hi && p[3] == 0xff && p[4] == 0xff && p[5] == 0xff && p[6] == 0x7f)
+        {
+            reg = (p[2] & 7) | ((p[0] & 1) << 3);
+            back = i - lo < 1024 ? i - lo : 1024;
+            if (ios_b3_bsr_after( p + 7, hi - i - 7 < 256 ? hi - i - 7 : 256, reg ) >= 0 ||
+                ios_b3_bsr_after( p - back, back, reg ) >= 0)
+            { *why = "a 64-bit move of the stride constant feeds a bsr (an encoding this scan does not patch)"; return 0; }
+            continue;
+        }
+        if ((reg = ios_b3_mov_reg( p, &len )) < 0) continue;
+        back = i - lo < 1024 ? i - lo : 1024;
+        fed = ios_b3_bsr_after( p + len, hi - i - len < 256 ? hi - i - len : 256, reg ) >= 0 ||
+              ios_b3_bsr_after( p - back, back, reg ) >= 0;
+        if (!fed) continue;
+        if (n >= max) { *why = "more than 32 stride constants near the allocator"; return 0; }
+        out[n].rva = i; out[n].len = (unsigned char)len;
+        memcpy( out[n].before, p, len ); memcpy( out[n].after, p, len );
+        out[n].after[len - 1] = 0x3f;
+        out[n].what = "auto: 1 << bsr(0x7fffffff)";
+        n++;
+        i += len - 1;
+    }
+    if (n < 6) { *why = n ? "fewer than 6 stride constants near the allocator (already 512 MB pools, or another layout)"
+                          : "no 1 GB stride constant near the allocator (already 512 MB pools, or another layout)"; return 0; }
+    if (n > 32) { *why = "more than 32 stride constants near the allocator"; return 0; }
+    return n;
+}
+
+static int ios_binned3_auto_patch( char *base, const IMAGE_NT_HEADERS *nt, const IMAGE_SECTION_HEADER *sec,
+                                   SIZE_T total_size, const UNICODE_STRING *nt_name )
+{
+    static struct ios_b3_site sites[64];
+    static struct ios_b3_build b;
+    static char title[160];
+    const char *why = NULL;
+    unsigned int n, k, xref = 0, at = 0;
+
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        (nt->FileHeader.Characteristics & IMAGE_FILE_DLL)) return 0;
+    n = ios_b3_auto_find( (const unsigned char *)base, total_size, sec, nt->FileHeader.NumberOfSections,
+                          sites, 32, &xref, &why );
+    if (!n)
+    {
+        if (strcmp( why, "no FMallocBinned3 in this executable" ))
+            dprintf( 2, "[binned3-auto] %s: not patched, %s (free check referenced at rva 0x%x)\n",
+                     debugstr_us(nt_name), why, xref );
+        return 0;
+    }
+    if (ios_b3_pool_copy_exists( base ))
+    {
+        dprintf( 2, "[binned3-auto] %s: not patched, its pool copy already exists\n", debugstr_us(nt_name) );
+        return 0;
+    }
+    snprintf( title, sizeof(title), "%s (auto)", debugstr_us(nt_name) );
+    memset( &b, 0, sizeof(b) );
+    b.title = title; b.site = sites; b.site_count = n;
+    b.reserve_before = 0xc00000000ULL; b.reserve_after = 0x600000000ULL;
+    for (k = 0; k < n; k++)
+        dprintf( 2, "[binned3-auto] site %u at rva 0x%x: mov %s%s, 0x7fffffff -> 0x3fffffff\n", k + 1, sites[k].rva,
+                 sites[k].len == 6 ? "r" : "e", (sites[k].len == 6 ? (const char *[]){ "8d", "9d", "10d", "11d", "12d", "13d", "14d", "15d" }
+                                               : (const char *[]){ "ax", "cx", "dx", "bx", "sp", "bp", "si", "di" })
+                                              [sites[k].before[sites[k].len - 5] & 7] );
+    if ((why = ios_b3_apply( base, &b, &at )))
+    {
+        dprintf( 2, "[binned3-auto] %s: not patched, %s (rva 0x%x, errno %d)\n", title, why, at, errno );
+        return 0;
+    }
+    dprintf( 2, "[binned3-auto] %s at %p: %u stride sites written in memory (FMallocBinned3 pools 1 GB -> 512 MB, "
+                "arena reserve 48 GB -> 24 GB; free check at rva 0x%x). madeira.cfg ue-binned3-auto = 0 turns it off\n",
+             title, base, n, xref );
+    return 1;
+}
+
 static void ios_binned3_512_patch( char *base, const IMAGE_NT_HEADERS *nt, const IMAGE_SECTION_HEADER *sec,
                                    SIZE_T total_size, const UNICODE_STRING *nt_name )
 {
@@ -26656,20 +26820,27 @@ static void ios_binned3_512_patch( char *base, const IMAGE_NT_HEADERS *nt, const
     int named = 0, relocated = 0;
     long long rel_delta = 0;
 
+    static int auto_on = -1;
+
     if (enabled < 0)
         enabled = madeira_cfg_bool( "ue-binned3-512", 0 );   /* [binned3-512]: Unreal Engine 5 FMallocBinned3 pools 1 GB -> 512 MB in memory, only for a verified build listed in virtual_ios.c (Subliminal: its 48 GB arena reserve -> 24 GB); the game files are not changed */
-    if (!enabled) return;
+    if (auto_on < 0)
+        auto_on = madeira_cfg_bool( "ue-binned3-auto", 1 );   /* [binned3-auto]: any Unreal Engine 5 game: find FMallocBinned3's 1 GB stride constants next to its free check and make the pools 512 MB, so its 48 GB arena reserve (which never fits here) becomes 24 GB; 0 = off */
     for (k = 0; k < ARRAY_SIZE(ios_b3_builds) && !b; k++)
     {
         if (!ios_b3_builds[k].file || !ios_image_file_is( nt_name, ios_b3_builds[k].file )) continue;
         named = 1;
+        if (!enabled) break;
         if (!(why = ios_b3_mismatch( base, total_size, nt, sec, &ios_b3_builds[k], &at ))) b = &ios_b3_builds[k];
     }
-    if (!named)
+    if (!named || !enabled)
     {
-        if (!(nt->FileHeader.Characteristics & IMAGE_FILE_DLL))
+        /* Not a listed build, or the listed game without ue-binned3-512 = 1: the scan. */
+        if (enabled && !named && !(nt->FileHeader.Characteristics & IMAGE_FILE_DLL))
             dprintf( 2, "[binned3-512] %s: not patched, no verified build of this executable is listed\n",
                      debugstr_us(nt_name) );
+        if (auto_on && !(nt->FileHeader.Characteristics & IMAGE_FILE_DLL))
+            ios_binned3_auto_patch( base, nt, sec, total_size, nt_name );
         return;
     }
     if (!b)
@@ -26692,7 +26863,10 @@ static void ios_binned3_512_patch( char *base, const IMAGE_NT_HEADERS *nt, const
             !madeira_cfg_bool( "ue-binned3-512-relocate", 1 ) ||   /* [binned3-512]: 0 = patch only the verified build, never a moved copy of its sites */
             nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 || listed->site_count > ARRAY_SIZE(moved) ||
             !ios_b3_relocate( base, total_size, nt, sec, listed, moved, &delta ))
+        {
+            if (auto_on) ios_binned3_auto_patch( base, nt, sec, total_size, nt_name );   /* [binned3-auto] as the fallback */
             return;
+        }
         moved_build = *listed;
         moved_build.site = moved;
         snprintf( moved_title, sizeof(moved_title), "%s, relocated", listed->title );
@@ -27379,7 +27553,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                      debugstr_us(nt_name), ptr, (unsigned long)total_size );
     }
     ios_fft_arena_patch( ptr, nt, sec, total_size, nt_name );   /* ml1299 */
-    ios_binned3_512_patch( ptr, nt, sec, total_size, nt_name );   /* [binned3-512], opt-in, verified builds only */
+    ios_binned3_512_patch( ptr, nt, sec, total_size, nt_name );   /* [binned3-512] verified builds (opt-in), [binned3-auto] any UE 5 exe */
 #endif
 
     /* set the image protections */

@@ -58,6 +58,7 @@ check("it runs after ml1299", src.index("    ios_fft_arena_patch( ptr, nt, sec, 
 check("it runs before the image protections and the JIT-pool copy",
       at < src.index("    /* set the image protections */", at) < src.index("Eagerly JIT-copy all EXEC sections", at))
 check("the switch is read once, default off", src.count('madeira_cfg_bool( "ue-binned3-512", 0 )') == 1)
+check("the automatic scan has its own switch, default on", src.count('madeira_cfg_bool( "ue-binned3-auto", 1 )') == 1)
 check("relocation has its own switch, default on (only reached with ue-binned3-512 = 1)",
       src.count('madeira_cfg_bool( "ue-binned3-512-relocate", 1 )') == 1)
 structs = src[src.index("#define IOS_B3_MAX_INSN"):src.index("static const struct ios_b3_build ios_b3_builds[] =")]
@@ -71,6 +72,8 @@ funcs = [function(sig) for sig in ("static int ios_image_file_is(",
                                    "static int ios_b3_bsr_after(",
                                    "static int ios_b3_relocate(",
                                    "static void ios_b3_masks(",
+                                   "static unsigned int ios_b3_auto_find(",
+                                   "static int ios_binned3_auto_patch(",
                                    "static void ios_binned3_512_patch(")]
 body = "".join(funcs[1:])
 for bad in ("NtAllocateVirtualMemory", "allocate_virtual_memory", "mmap(", "open(", "fopen", "write(", "unlink"):
@@ -303,7 +306,7 @@ int main(int argc, char **argv)
         expect("off: Subliminal untouched, nothing logged", 0, NULL);
         set_name("\\??\\C:\\Games\\Dreamcore\\Dreamcore-Win64-Shipping.exe"); run();
         expect("off: Dreamcore untouched, nothing logged", 0, NULL);
-        if (cfg_calls != 1 || sha_calls || mprotect_calls) { printf("FAIL off: cfg %u, sha %u, mprotect %u\n", cfg_calls, sha_calls, mprotect_calls); fails++; }
+        if (cfg_calls != 2 || sha_calls || mprotect_calls)   /* ue-binned3-512 and ue-binned3-auto, each read once */ { printf("FAIL off: cfg %u, sha %u, mprotect %u\n", cfg_calls, sha_calls, mprotect_calls); fails++; }
         else printf("ok   off: the switch is read once; nothing hashed or made writable\n");
         return fails != 0;
     }
@@ -530,10 +533,121 @@ int main(void)
 RELOC2 = (RELOC2.replace("ORIG3_BYTES", carr(t3_img)).replace("ORIG_BYTES", carr(t2_img))
           .replace("WANT_BYTES", carr(t2_want)))
 
+
+# ---- [binned3-auto]: a synthetic UE 5 executable --------------------------
+# .text 0x1000..0x13000, .rdata 0x13000..0x14000. Seven stride sites (each form the
+# scan patches) feed a bsr after them, an eighth is a loop reload whose bsr is
+# behind it; a mov ecx, 0x7fffffff that feeds nothing and one outside the
+# window stay; the lea at 0xaf00 references the UTF-16 free-check string.
+A_SIZE = 0x14000
+def auto_image(variant="ok"):
+    img = bytearray(b"\xcc" * A_SIZE)
+    img[0x13000:A_SIZE] = bytes(A_SIZE - 0x13000)
+    text = "FMallocBinned3 Attempt to free an unrecognized small block %p"
+    if variant != "nostring":
+        img[0x13100:0x13100 + 2 * len(text)] = text.encode("utf-16-le")
+    if variant != "noref":
+        at = 0xaf00; disp = 0x13100 - (at + 7)
+        img[at:at + 7] = bytes([0x48, 0x8d, 0x15]) + disp.to_bytes(4, "little", signed=True)
+    sites = []
+    forms = [("41bcffffff7f", "490fbdc4"), ("b8ffffff7f", "0fbdc8"), ("baffffff7f", "0fbdc2"),
+             ("41bbffffff7f", "490fbdc3"), ("b8ffffff7f", "0fbdc0"), ("b8ffffff7f", "0fbdd0"), ("b8ffffff7f", "0fbdc8")]
+    for k, (mov, bsr) in enumerate(forms):
+        at = 0x9000 + k * 0x300
+        m = bytes.fromhex(mov)
+        img[at:at + len(m)] = m
+        img[at + len(m) + 6:at + len(m) + 6 + len(bsr) // 2] = bytes.fromhex(bsr)
+        sites.append((at, len(m)))
+    # loop reload: bsr edx at 0x5600, mov edx, 0x7fffffff 0x200 later
+    img[0xb600:0xb603] = bytes.fromhex("0fbdc2"); img[0xb800:0xb805] = bytes.fromhex("baffffff7f"); sites.append((0xb800, 5))
+    img[0xc000:0xc005] = bytes.fromhex("b9ffffff7f")                          # mov ecx: no bsr of ecx anywhere
+    img[0x1100:0x1105] = bytes.fromhex("b8ffffff7f"); img[0x1108:0x110b] = bytes.fromhex("0fbdc0")   # outside +-24 KB
+    if variant == "mov64":
+        img[0xc400:0xc407] = bytes.fromhex("48c7c0ffffff7f"); img[0xc409:0xc40c] = bytes.fromhex("0fbdc8")
+    want = bytearray(img)
+    for at, n in sites:
+        want[at + n - 1] = 0x3f
+    return img, want
+
+a_ok, a_want = auto_image()
+a_noref, _ = auto_image("noref")
+a_nostr, _ = auto_image("nostring")
+a_m64, _ = auto_image("mov64")
+AUTO = PRELUDE + r"""
+static uintptr_t host_page_mask = 0xfff;
+static char logbuf[65536];
+static struct { char *pe_base; int unmapped; } ios_jit_mappings[4];
+static int ios_jit_mapping_count;
+static int madeira_cfg_bool(const char *key, int dflt)
+{
+    if (!strcmp(key, "ue-binned3-512")) return 0;
+    if (!strcmp(key, "ue-binned3-auto")) return 1;
+    return dflt;
+}
+static const char *debugstr_us(const UNICODE_STRING *us) { (void)us; return "<image>"; }
+#define dprintf(fd, ...) snprintf(logbuf + strlen(logbuf), sizeof(logbuf) - strlen(logbuf), __VA_ARGS__)
+""" + SHA256 + structs + r_table + "".join(funcs) + r"""
+static const unsigned char OK[0x14000] = OK_BYTES;
+static const unsigned char WANT[0x14000] = WANT_BYTES;
+static const unsigned char NOREF[0x14000] = NOREF_BYTES;
+static const unsigned char NOSTR[0x14000] = NOSTR_BYTES;
+static const unsigned char M64[0x14000] = M64_BYTES;
+static unsigned char *img;
+static IMAGE_NT_HEADERS nt;
+static IMAGE_SECTION_HEADER sec[2];
+static UNICODE_STRING name;
+static WCHAR wbuf[128];
+static int fails;
+static void reset(const unsigned char *src, unsigned short chars)
+{
+    const char *s = "\\\\??\\\\C:\\\\G\\\\SomeGame-Win64-Shipping.exe";
+    size_t i, n = strlen(s);
+    for (i = 0; i < n; i++) wbuf[i] = (unsigned char)s[i];
+    name.Buffer = wbuf; name.Length = name.MaximumLength = (unsigned short)(n * 2);
+    memcpy(img, src, 0x14000);
+    nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64; nt.FileHeader.NumberOfSections = 2;
+    nt.FileHeader.TimeDateStamp = 0x33333333; nt.FileHeader.Characteristics = chars;
+    nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC; nt.OptionalHeader.SizeOfImage = 0x14000;
+    sec[0].VirtualAddress = 0x1000; sec[0].Misc.VirtualSize = 0x12000; sec[0].SizeOfRawData = 0x12000; sec[0].Characteristics = 0x60000020;
+    sec[1].VirtualAddress = 0x13000; sec[1].Misc.VirtualSize = 0x1000; sec[1].SizeOfRawData = 0x1000; sec[1].Characteristics = 0x40000040;
+    logbuf[0] = 0; ios_jit_mapping_count = 0;
+}
+static void run(void) { ios_binned3_512_patch((char *)img, &nt, sec, 0x14000, &name); }
+static void expect(const char *what, int good)
+{
+    printf("%s %s\n", good ? "ok  " : "FAIL", what);
+    if (!good) { printf("      log: %s", logbuf[0] ? logbuf : "(empty)\n"); fails++; }
+}
+int main(void)
+{
+    unsigned i, d;
+    if (posix_memalign((void **)&img, 0x1000, 0x14000)) return 2;
+    reset(OK, 0x22); run();
+    for (i = d = 0; i < 0x14000; i++) d += img[i] != OK[i];
+    expect("auto: an unlisted UE 5 exe gets exactly its 8 stride sites (incl. a loop reload), nothing else",
+           !memcmp(img, WANT, 0x14000) && d == 8 && strstr(logbuf, "8 stride sites written"));
+    reset(OK, 0x2022); run();
+    expect("auto: a DLL is never scanned", !memcmp(img, OK, 0x14000) && !logbuf[0]);
+    reset(NOREF, 0x22); run();
+    expect("auto: the string without a code reference -> nothing written, logged",
+           !memcmp(img, NOREF, 0x14000) && strstr(logbuf, "no reference in the code"));
+    reset(NOSTR, 0x22); run();
+    expect("auto: no FMallocBinned3 (not UE 5 / other allocator) -> nothing written, silent", !memcmp(img, NOSTR, 0x14000) && !logbuf[0]);
+    reset(M64, 0x22); run();
+    expect("auto: a 64-bit move of the constant feeding a bsr -> nothing written (no half patch)",
+           !memcmp(img, M64, 0x14000) && strstr(logbuf, "64-bit move"));
+    reset(WANT, 0x22); run();
+    expect("auto: an exe already at 512 MB pools -> nothing written", !memcmp(img, WANT, 0x14000) && strstr(logbuf, "no 1 GB stride"));
+    return fails != 0;
+}
+"""
+AUTO = (AUTO.replace("OK_BYTES", carr(a_ok)).replace("WANT_BYTES", carr(a_want)).replace("NOREF_BYTES", carr(a_noref))
+        .replace("NOSTR_BYTES", carr(a_nostr)).replace("M64_BYTES", carr(a_m64)))
+
 flags = ["-std=gnu11", "-Wall", "-Wno-unused-function", "-Werror=implicit-function-declaration",
          "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
 with tempfile.TemporaryDirectory() as tmp:
-    for name, code, runs in (("lint", LINT, [[]]), ("harness", HARNESS, [["off"], ["on"]]), ("reloc", RELOC, [[]]), ("reloc2", RELOC2, [[]])):
+    for name, code, runs in (("lint", LINT, [[]]), ("harness", HARNESS, [["off"], ["on"]]), ("reloc", RELOC, [[]]), ("reloc2", RELOC2, [[]]), ("auto", AUTO, [[]])):
         c, exe = os.path.join(tmp, name + ".c"), os.path.join(tmp, name)
         Path(c).write_text(code)
         built = subprocess.run([cc, *flags, c, "-o", exe], capture_output=True, text=True)

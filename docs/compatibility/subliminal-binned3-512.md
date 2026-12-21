@@ -313,3 +313,26 @@ free-bundles function `0x131e6a0`. That function loads `edx = 0x7fffffff` before
 probe only took a constant that a `bsr` *follows*, so it missed the reload: the first block of a
 freed bundle went to the 512 MB pool, every later one to the 1 GB pool. Added as the 12th site; it
 lies inside the verified range `0x131e6a0+0x2c7`, and the rigid relocation pattern now spans it.
+
+## Any UE 5 game: `[binned3-auto]` (build #19, on by default)
+
+Every UE 5.4+ game that uses FMallocBinned3 asks for the same 48 GB arena, and it never fits here
+(the largest free run is 32 GB), so the 512 MB layout is now applied to any 64-bit executable that
+is not handled by the verified table above (`ue-binned3-auto`, default 1; 0 turns it off).
+
+The scan in `ios_b3_auto_find` needs no per-game table:
+
+1. the UTF-16 string `FMallocBinned3 Attempt to free an unrecognized small block` in a data
+   section (no string: not UE 5's allocator, nothing happens and nothing is logged);
+2. its RIP-relative `lea` references in the code, all in one section and within 128 KB;
+3. within ±24 KB of them, every `mov r32, 0x7fffffff` (`B8+r`, `41 B8+r`) whose register is the
+   source of a `bsr`/`lzcnt` within 1 KB before it (a loop reload, like Subliminal's 12th site) or
+   256 bytes after it (`1 << bsr(0x7fffffff)`, the stride idiom);
+4. nothing is written unless 6 to 32 sites qualify and no `mov r64, imm32` of the constant feeds a
+   bsr in that window, so a layout the scan does not understand is left whole.
+
+Checked against Subliminal's own allocator code (the build #16 dump with the 11 written sites put
+back to `0x7fffffff`): the scan finds exactly the 12 verified sites, including the loop reload the
+original probe missed, and nothing else. On the dump as build #16 left it (11 already at 512 MB) it
+refuses. The synthetic harness in `tests/host/check-binned3-512.py` (`auto`) covers the other
+outcomes. Not yet run on a device; look for `[binned3-auto] … stride sites written` in the log.
