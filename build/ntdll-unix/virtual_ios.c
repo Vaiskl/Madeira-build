@@ -15783,11 +15783,10 @@ static int ios_sc_name_is( const char *name, const char *want )
     return !*name && !*want;
 }
 
-/* 1 when the path's last component (after '\' or '/') is SocialClubHelper.exe. */
-static int ios_sc_path_is_helper( const WCHAR *path, size_t len )
+/* 1 when the path's last component (after '\' or '/') is `name` (lower case), case-insensitively. */
+static int ios_sc_base_is( const WCHAR *path, size_t len, const char *name, size_t n )
 {
-    static const char helper[] = "socialclubhelper.exe";
-    size_t base = 0, k, n = sizeof(helper) - 1;
+    size_t base = 0, k;
 
     if (!path) return 0;
     for (k = 0; k < len; k++) if (path[k] == '\\' || path[k] == '/') base = k + 1;
@@ -15795,10 +15794,39 @@ static int ios_sc_path_is_helper( const WCHAR *path, size_t len )
     for (k = 0; k < n; k++)
     {
         WCHAR c = path[base + k];
+        char w = name[k];
         if (c >= 'A' && c <= 'Z') c += 32;
-        if (c != (WCHAR)helper[k]) return 0;
+        if (w >= 'A' && w <= 'Z') w += 32;
+        if (c != (WCHAR)(unsigned char)w) return 0;
     }
     return 1;
+}
+
+/* 1 when the path's last component is SocialClubHelper.exe, or one of the programs in
+ * env MADEIRA_SC_PA_EXES (comma-separated file names): another program that embeds
+ * Chromium and asks for the same PartitionAlloc pools, so it gets the same layout.
+ * RaceRoom (build #21): RRRE64.exe's chrome_elf.dll asked for 32 GB, then 64 GB, was
+ * refused both and stopped itself (80000003) with SC_PA_POOLS = 2 set, because the
+ * layout only served SocialClubHelper.exe. */
+static int ios_sc_path_is_helper( const WCHAR *path, size_t len )
+{
+    static const char helper[] = "socialclubhelper.exe";
+    const char *list, *p;
+
+    if (ios_sc_base_is( path, len, helper, sizeof(helper) - 1 )) return 1;
+    if (!(list = getenv( "MADEIRA_SC_PA_EXES" )) || !*list) return 0;
+    for (p = list; *p; )
+    {
+        const char *e = p;
+        size_t n;
+        while (*e && *e != ',') e++;
+        while (p < e && *p == ' ') p++;
+        n = (size_t)(e - p);
+        while (n && p[n - 1] == ' ') n--;
+        if (n && ios_sc_base_is( path, len, p, n )) return 1;
+        p = *e ? e + 1 : e;
+    }
+    return 0;
 }
 
 /* Is the calling pseudo-process SocialClubHelper.exe? (its PEB's image path) */

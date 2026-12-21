@@ -45,6 +45,18 @@ xcodebuild \
 
 python3 "$ROOT/tools/build/runtime-components.py" bundle "$APP"
 
+# The build's own number in the [build] line and Settings (BuildStamp, Library.swift):
+# a Madeira-build snapshot's subject ends "(build #N)". Without one the stamp stays
+# CFBundleShortVersionString (CFBundleVersion), as before.
+subject="$(git -C "$ROOT" log -1 --format=%s 2>/dev/null || true)"
+if [[ "$subject" =~ \(build\ \#([0-9]+)\) ]]; then
+  short="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo '?')"
+  stamp="v0.2.0 build #${BASH_REMATCH[1]} (${short})"
+  /usr/libexec/PlistBuddy -c "Delete :MadeiraBuild" "$APP/Info.plist" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :MadeiraBuild string $stamp" "$APP/Info.plist" || true
+  echo "Build stamp: $stamp"
+fi
+
 # Preserve Madeira's requested JIT/debug entitlements in the IPA. SideStore will
 # replace this ad-hoc signature with the user's development signature while
 # retaining the supported entitlements.

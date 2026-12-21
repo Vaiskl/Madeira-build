@@ -46,6 +46,8 @@ enum LogSummary {
         "steamerrorreporter.exe", "steamerrorreporter64.exe", "steamservice.exe",
         "vulkandriverquery.exe", "vulkandriverquery64.exe", "gldriverquery.exe",
         "gldriverquery64.exe", "crs-handler.exe", "rundll32.exe", "start.exe",
+        // Crash reporters games start beside themselves (Unreal's Sentry plugin: Subliminal, 2026-12-21).
+        "crashpad_handler.exe", "crashreportclient.exe", "unrealcefsubprocess.exe",
     ]
 
     struct Process {
