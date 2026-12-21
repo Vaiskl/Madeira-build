@@ -92,6 +92,7 @@ final class LogStore: ObservableObject {
         // A session that never returned to the library (a crash, Force close) wrote
         // no madeira-summary.txt; summarize it now. A launch without a session
         // leaves the last summary in place (LogSummary.write).
+        LogSummary.autoFixHook = { AutoFix.consider($0) }   // AutoFix, at the end of this file
         if FileManager.default.fileExists(atPath: prevLogURL.path) {
             LogSummary.writeLater(from: prevLogURL, source: "madeira-log.prev.txt (the previous run)")
         }
@@ -389,5 +390,95 @@ final class LogStore: ObservableObject {
                 handle.closeFile()
             }
         }
+    }
+}
+
+// MARK: - Auto-fix
+
+/// Auto-fix (madeira.cfg `auto-fix`, default on): after a session that failed in a
+/// way Madeira recognises (LogSummary.Facts) and knows a setting for, the setting is
+/// added to that game's own config, so the next start uses it. A game that ran
+/// without a known problem is never touched.
+///
+/// - Lines are added only for keys the game's file does not set at all, so a value
+///   the player wrote (even `pool-split = 0`) always wins.
+/// - Each change is one block between `# auto-fix ...` and `# end auto-fix`;
+///   deleting the block in Game details > Advanced > This game's config undoes it.
+/// - One step per session, so each log shows what the last step did; a problem
+///   whose steps are all in place is reported, not retried.
+/// - Each session is considered once, although its summary can be written up to
+///   three times (going to the background, back in the library, the next launch).
+enum AutoFix {
+    private static let launchKey = "madeira.autofix.launch"       // [path, title, bits, launch id]
+    private static let doneKey = "madeira.autofix.considered"     // the launch id last considered
+
+    /// Library launch: which game this session is, for the summary written later.
+    static func noteLaunch(windowsPath: String, title: String, bits: Int) {
+        UserDefaults.standard.set([windowsPath, title, String(bits), UUID().uuidString], forKey: launchKey)
+    }
+
+    /// The escalation for "the JIT pool ran out / a DLL failed with out of memory" in a
+    /// 64-bit game (Give-to-Claude guide, section 5): the standard pair first, then the
+    /// split pool's extra region and page fit.
+    static let poolSteps: [[(String, String)]] = [
+        [("pool-split", "1"), ("env.MADEIRA_X64_IMAGE_NOCOPY", "1")],
+        [("pool-mid", "1"), ("pool-page-fit", "1")],
+    ]
+
+    /// LogSummary.autoFixHook. Returns what was done, in words, or nil.
+    static func consider(_ f: LogSummary.Facts) -> String? {
+        guard MadeiraConfig.bool("auto-fix", default: true) else { return nil }
+        guard let launch = UserDefaults.standard.stringArray(forKey: launchKey), launch.count == 4 else { return nil }
+        let path = launch[0], title = launch[1], bits = Int(launch[2]) ?? 0, id = launch[3]
+        guard UserDefaults.standard.string(forKey: doneKey) != id else { return nil }
+
+        let file = GameProfile(windowsPath: path)
+        let set = file.values
+        var reason = ""
+        var lines: [(String, String)] = []
+        var avx = false
+
+        if (f.exhausted > 0 || f.dllOutOfMemory) && bits != 32 {
+            reason = "the JIT pool ran out" + (f.dllOutOfMemory ? " and a DLL could not load (out of memory)" : "")
+            for step in poolSteps {
+                let missing = step.filter { set[$0.0] == nil }
+                if !missing.isEmpty { lines = missing; break }
+            }
+            if lines.isEmpty {
+                UserDefaults.standard.set(id, forKey: doneKey)
+                return "\(title): \(reason), and every memory setting auto-fix knows is already in its config. "
+                    + "Nothing more was changed; tap Get Help from Claude."
+            }
+        } else if f.oversizeRefused && set["oversize-reserve"] == nil {
+            reason = "a memory reservation of 64 GB or more was refused"
+            lines = [("oversize-reserve", "1")]
+        } else if f.illegalInstruction && bits != 32 && !LibraryPrefs.avx(path) {
+            reason = "the game used an instruction (AVX) this CPU lacks"
+            avx = true
+        } else {
+            return nil
+        }
+        UserDefaults.standard.set(id, forKey: doneKey)
+
+        if avx {
+            LibraryPrefs.setAVX(true, for: path)
+            fputs("[auto-fix] \(title): \(reason); turned on Game details > Compatibility > AVX and AVX2\n", stderr)
+            return "\(title): \(reason). Turned on AVX and AVX2 (Game details > Compatibility); it applies at the next start."
+        }
+        let day = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate])
+        var block = "# auto-fix \(day): \(reason). Delete this block to undo; auto-fix = 0 in madeira.cfg turns auto-fix off.\n"
+        for (k, v) in lines { block += "\(k) = \(v)\n" }
+        block += "# end auto-fix\n"
+        var text = file.text
+        if !text.isEmpty && !text.hasSuffix("\n") { text += "\n" }
+        file.text = text + (text.isEmpty ? "" : "\n") + block
+        let added = lines.map { "\($0.0) = \($0.1)" }.joined(separator: ", ")
+        guard file.values[lines[0].0] != nil else {
+            fputs("[auto-fix] \(title): could not write its config\n", stderr)
+            return nil
+        }
+        fputs("[auto-fix] \(title): \(reason); added \(added) to its config\n", stderr)
+        return "\(title): \(reason). Added \(added) to this game's config (Game details > Advanced); "
+            + "it applies at the next start. Delete the auto-fix block there to undo."
     }
 }

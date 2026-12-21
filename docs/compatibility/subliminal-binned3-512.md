@@ -336,3 +336,20 @@ back to `0x7fffffff`): the scan finds exactly the 12 verified sites, including t
 original probe missed, and nothing else. On the dump as build #16 left it (11 already at 512 MB) it
 refuses. The synthetic harness in `tests/host/check-binned3-512.py` (`auto`) covers the other
 outcomes. Not yet run on a device; look for `[binned3-auto] … stride sites written` in the log.
+
+## Build #19 on device, and what build #20 changes
+
+Build #19 with `pool-split = 1` and `env.MADEIRA_X64_IMAGE_NOCOPY = 1`: all 12 sites written, the
+24 GB arena granted at `0x7600000000`, no "unrecognized small block". Subliminal reaches its menu
+and plays (about 30 FPS at 944x656, High preset).
+
+Rendering: of about 1,400 graphics pipelines, three failed, all of them UE's volume voxelization
+(`VoxelizeVS`/`VoxelizeGS`, a geometry-shader pipeline): `VS(gs): converted library has no function
+'VoxelizeVS'`, then the geometry shader dropped, Metal refusing the plain pipeline ("vertex shader's
+return type is void") and every draw of it skipped (~15,000 per session). The converter had returned
+only the object-stage variant, `VoxelizeVS.dxil_irconverter_object_shader`, which is exactly what
+winemetal builds the geometry pipeline from. Build #20 accepts that variant
+(`[madeira-d3d12] … exists only as its object-stage variant`).
+
+Stutter: 500 pipelines built at first draw took 13.4 s on the render thread (27 ms each, one
+hitch apiece). `pso-async = 1` builds them on a background thread instead.

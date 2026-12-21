@@ -22,6 +22,11 @@ import Foundation
 enum LogSummary {
     static let fileName = "madeira-summary.txt"
 
+    /// Set by the app (LogStore): looks at a session's facts and, when they show a
+    /// known problem with a known setting, adds it to the game's config (AutoFix).
+    /// Returns what it did, in words, for the summary. Nil in host tests.
+    nonisolated(unsafe) static var autoFixHook: ((Facts) -> String?)?
+
     /// DLLs a session looks for and runs fine without (docs: the plan's "harmless
     /// warnings" list): Wine's other display drivers, Windows' sign-in packages,
     /// Steam's optional modules, and debugging tools games probe for.
@@ -96,6 +101,12 @@ enum LogSummary {
         var exhaustedWant: UInt64 = 0
         var tailGrants: [UInt64] = []
         var dock: [String: String] = [:]
+        /// A reserve of 64 GB or more was refused that oversize-reserve = 1 would have served in part.
+        var oversizeRefused = false
+        /// A program ended on an instruction this CPU lacks (c000001d).
+        var illegalInstruction = false
+        /// A DLL could not be loaded for lack of memory (c0000017).
+        var dllOutOfMemory: Bool { missing.contains { $0.status.lowercased() == "c0000017" } }
 
         var game: String? {
             if let steamGame { return steamGame }
@@ -220,6 +231,9 @@ enum LogSummary {
                 facts.startProgramFailed = String(line[f.upperBound...].prefix(160))
             }
             if let r = line.range(of: "[exit-report] status=") { facts.exitReport = String(line[r.upperBound...]) }
+            if line.contains("Large memory reservations) would serve it in part") { facts.oversizeRefused = true }
+            if line.contains("exit_code=0xc000001d") || line.contains("Unhandled illegal instruction")
+                || line.lowercased().contains("[exit-report] status=0xc000001d") { facts.illegalInstruction = true }
             if line.contains("[frontend] graceful close requested"), facts.quitAsked == nil {
                 facts.quitAsked = facts.lastTime ?? "?"
             }
@@ -381,8 +395,11 @@ enum LogSummary {
     static func write(from log: URL, source: String) -> Bool {
         guard let f = facts(fromFileAt: log), f.sawSession else { return false }
         let out = log.deletingLastPathComponent().appendingPathComponent(fileName)
+        var body = text(f, source: source)
+        // Auto-fix (GameRecommendationsApply.swift, AutoFix): settings it added to the game's config for this run.
+        if let note = autoFixHook?(f) { body += "\nAuto-fix: " + note + "\n" }
         do {
-            try text(f, source: source).write(to: out, atomically: true, encoding: .utf8)
+            try body.write(to: out, atomically: true, encoding: .utf8)
             keepGameLog(log)
             return true
         } catch {

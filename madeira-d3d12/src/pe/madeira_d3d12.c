@@ -18413,6 +18413,22 @@ again:
     /* The converter RENAMES entry points, so the function is looked up by the
      * name reflection reported, never by the D3D-side name. */
     fn = MTLLibrary_newFunction(lib, name);
+    /* A vertex shader converted for geometry emulation can come back with ONLY its
+     * object-stage variant, "<name>.dxil_irconverter_object_shader" (Subliminal's
+     * VoxelizeVS, build #19: every volumetric-fog voxelization draw was skipped
+     * because the plain name was missing). The geometry pipeline is built from that
+     * variant anyway (winemetal looks up "<vertex_function>.dxil_irconverter_object_shader"),
+     * so it counts as found; name_out keeps the plain name winemetal expects. */
+    if (!fn && o && o->gs_emulation && !o->lib_only) {
+        char alt[192];
+        snprintf(alt, sizeof alt, "%s.dxil_irconverter_object_shader", name);
+        fn = MTLLibrary_newFunction(lib, alt);
+        if (fn) {
+            static unsigned said_obj;
+            if (said_obj++ < 8)
+                d3d12_log("[madeira-d3d12] %s: '%s' exists only as its object-stage variant; the geometry pipeline uses it\n", tag, name);
+        }
+    }
     InterlockedExchangeAdd64(&g_pt_lib, mad_qpc() - lib_t0); InterlockedIncrement(&g_pn_lib);
     if (!fn) {
         d3d12_log("[madeira-d3d12] %s: converted library has no function '%s'\n", tag, name);
