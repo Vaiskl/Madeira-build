@@ -420,8 +420,11 @@ enum AutoFix {
     /// The escalation for "the JIT pool ran out / a DLL failed with out of memory" in a
     /// 64-bit game (Give-to-Claude guide, section 5): the standard pair first, then the
     /// split pool's extra region and page fit.
+    /// NOCOPY is its own later step: The Complex: Expedition (21 Dec 2026) crashed in its
+    /// static initialisers with it (a data import read as null) and ran without it.
     static let poolSteps: [[(String, String)]] = [
-        [("pool-split", "1"), ("env.MADEIRA_X64_IMAGE_NOCOPY", "1")],
+        [("pool-split", "1")],
+        [("env.MADEIRA_X64_IMAGE_NOCOPY", "1")],
         [("pool-mid", "1"), ("pool-page-fit", "1")],
     ]
 

@@ -392,6 +392,44 @@ DLGPROC get_dialog_proc( DLGPROC ret, BOOL ansi )
  * get_desktop_window in winstation_ios.c). */
 void *ios_win32u_session_peb = NULL;
 
+/* ml2101 gdi-early: gdi_init() exactly once for the task, from init_user (the
+ * normal path, user32's DllMain) or from the first GDI object a DLL creates
+ * BEFORE user32 has run it. A dependency cycle in the eagerly loaded system
+ * DLLs (user32 -> advapi32 -> rpcrt4 -> oleaut32 -> comctl32 -> user32) can
+ * attach comctl32 first; its DllMain does CreateBitmap(8, 8, ...) and
+ * alloc_gdi_handle then wrote through a NULL handle table (Endless
+ * Liminality / UnrealPractice: hang at "Starting" after that fault left
+ * gdi_lock held). Only that case takes the early path: a session where user32
+ * initialised first is unchanged. MADEIRA_GDI_EARLY=0 turns it off. */
+static pthread_once_t ios_gdi_once = PTHREAD_ONCE_INIT;
+static int ios_gdi_ready;
+
+static void ios_gdi_init_body(void)
+{
+    extern void ios_wow_fixup_peb64_ptrs(void);
+    ios_wow_fixup_peb64_ptrs();
+    gdi_init();
+    __atomic_store_n( &ios_gdi_ready, 1, __ATOMIC_RELEASE );
+}
+
+void ios_gdi_init_once(void)
+{
+    pthread_once( &ios_gdi_once, ios_gdi_init_body );
+}
+
+void ios_gdi_early( const char *caller )
+{
+    static int off = -1, said;
+    if (__atomic_load_n( &ios_gdi_ready, __ATOMIC_ACQUIRE )) return;
+    if (off < 0) { const char *e = getenv( "MADEIRA_GDI_EARLY" ); off = (e && e[0] == '0') ? 1 : 0; }
+    if (off) return;
+    if (!said++)
+        fprintf( stderr, "[gdi-early] ml2101 %s before user32 set up win32u (pid %04x): GDI "
+                 "initialised now (MADEIRA_GDI_EARLY=0 disables)\n", caller,
+                 (int)HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess ) );
+    ios_gdi_init_once();
+}
+
 static void init_user(void)
 {
     /* gdi_init() -> font_init()
@@ -408,7 +446,7 @@ static void init_user(void)
 
     init_startup_info();
     shared_session_init();
-    gdi_init();
+    ios_gdi_init_once();   /* ml2101: may already have run (ios_gdi_early) */
     sysparams_init();
     winstation_init();
     register_desktop_class();

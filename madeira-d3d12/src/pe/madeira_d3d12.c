@@ -12325,6 +12325,29 @@ static const D3D12_RESOURCE_DESC *mad_desc_mips(const D3D12_RESOURCE_DESC *in, D
 
 /* The standard subresource layout: rows padded to 256 bytes, each subresource
  * starting on a 512-byte boundary. Both constants are the API's own. */
+static int mad_footprint_block_on(void) {   /* ml2102 */
+    static int v = -1;
+    if (v < 0) {
+        v = mad_cfg_int_pe("d3d12-footprint-block", 1) ? 1 : 0;
+        d3d12_log("[madeira-d3d12] ml2102 footprint-block = %d (block-compressed footprints in whole blocks)\n", v);
+    }
+    return v;
+}
+/* ml2102: a copy extent never runs past the subresource it targets. With
+ * whole-block footprints a 2x2 BC mip arrives as a 4x4 box; Metal wants the
+ * real edge. Returns how many extents it shortened. */
+static unsigned mad_clamp_extent(UINT *len, UINT at, UINT limit) {
+    if (at >= limit) return 0;
+    if (*len > limit - at) { *len = limit - at; return 1; }
+    return 0;
+}
+static void mad_clamp_copy(UINT *w, UINT *h, UINT *d, UINT x, UINT y, UINT z, UINT mw, UINT mh, UINT md) {
+    static volatile LONG said;
+    unsigned n = mad_clamp_extent(w, x, mw) + mad_clamp_extent(h, y, mh) + mad_clamp_extent(d, z, md);
+    if (n && InterlockedIncrement(&said) <= 4)
+        d3d12_log("[madeira-d3d12] ml2102 copy extent clamped to the subresource: %ux%ux%u at %u,%u,%u of %ux%ux%u\n",
+                  *w, *h, *d, x, y, z, mw, mh, md);
+}
 static void STDMETHODCALLTYPE device_GetCopyableFootprints(ID3D12Device *This,
         const D3D12_RESOURCE_DESC *desc, UINT first, UINT count, UINT64 base_offset,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts, UINT *row_count, UINT64 *row_size,
@@ -12357,6 +12380,17 @@ static void STDMETHODCALLTYPE device_GetCopyableFootprints(ID3D12Device *This,
         if (layouts) {
             layouts[i].Offset = offset;
             layouts[i].Footprint.Format = desc->Format;
+            /* ml2102 footprint-block: D3D12 reports a block-compressed
+             * subresource's footprint in whole blocks (a 2x2 BC mip is 4x4),
+             * and engines size their copy boxes from it. Unaligned, Unreal
+             * logged ~2,600 "not aligned to block size" errors per session for
+             * mips 3-6 (Subliminal). The copies themselves are clamped to the
+             * real mip (mad_clamp_copy). madeira.cfg d3d12-footprint-block = 0:
+             * the texel size, as before. */
+            if (block > 1 && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && mad_footprint_block_on()) {
+                w = ((w + block - 1) / block) * block;
+                h = ((h + block - 1) / block) * block;
+            }
             layouts[i].Footprint.Width = (UINT)w;
             layouts[i].Footprint.Height = (UINT)h;
             layouts[i].Footprint.Depth = (UINT)d;
@@ -20451,6 +20485,7 @@ static void STDMETHODCALLTYPE list_CopyTextureRegion(ID3D12GraphicsCommandList *
             c->u.bt.w = box->right - box->left; c->u.bt.h = box->bottom - box->top; c->u.bt.d = box->back - box->front;
         }
         c->u.bt.x = x; c->u.bt.y = y; c->u.bt.z = z;
+        mad_clamp_copy(&c->u.bt.w, &c->u.bt.h, &c->u.bt.d, x, y, z, w, h, dd);   /* ml2102 */
         return;
     }
     if (s->texture && !d->texture) {           /* readback: texture -> buffer */
@@ -20466,6 +20501,7 @@ static void STDMETHODCALLTYPE list_CopyTextureRegion(ID3D12GraphicsCommandList *
         c->u.bt.x = 0; c->u.bt.y = 0; c->u.bt.z = 0;
         if (box) { c->u.bt.x = box->left; c->u.bt.y = box->top; c->u.bt.z = box->front;
                    c->u.bt.w = box->right - box->left; c->u.bt.h = box->bottom - box->top; c->u.bt.d = box->back - box->front; }
+        mad_clamp_copy(&c->u.bt.w, &c->u.bt.h, &c->u.bt.d, c->u.bt.x, c->u.bt.y, c->u.bt.z, w, h, dd);   /* ml2102 */
         {   /* ml1100: pitches from the footprint, and DstX/Y/Z is an offset INTO it */
             UINT fw = f->Footprint.Width ? f->Footprint.Width : w, fh = f->Footprint.Height ? f->Footprint.Height : h;
             c->u.bt.row = f->Footprint.RowPitch ? f->Footprint.RowPitch : (UINT)(((fw + block - 1) / block) * bytes);
@@ -20486,6 +20522,12 @@ static void STDMETHODCALLTYPE list_CopyTextureRegion(ID3D12GraphicsCommandList *
         c->u.tt.w = w; c->u.tt.h = h; c->u.tt.d = dd;
         if (box) { c->u.tt.sx = box->left; c->u.tt.sy = box->top; c->u.tt.sz = box->front;
                    c->u.tt.w = box->right - box->left; c->u.tt.h = box->bottom - box->top; c->u.tt.d = box->back - box->front; }
+        {   /* ml2102: inside both the source and the destination subresource */
+            UINT dw, dh, ddd;
+            mad_clamp_copy(&c->u.tt.w, &c->u.tt.h, &c->u.tt.d, c->u.tt.sx, c->u.tt.sy, c->u.tt.sz, w, h, dd);
+            mad_mip_dims(d, c->u.tt.dlevel, &dw, &dh, &ddd);
+            mad_clamp_copy(&c->u.tt.w, &c->u.tt.h, &c->u.tt.d, x, y, z, dw, dh, ddd);
+        }
         return;
     }
     list_CopyBufferRegion(This, dst->pResource, 0, src->pResource, 0, s->size < d->size ? s->size : d->size);

@@ -108,7 +108,18 @@ git push build $C:refs/heads/codex/pr-build-steam-rng-fix
 
 | #21 | `env.MADEIRA_SC_PA_EXES`: the Social Club PartitionAlloc layout (`SC_PA_POOLS = 2`) for other Chromium-embedding programs (RaceRoom's RRRE64.exe). Crash reporters no longer named as "the game" in summaries. The build number is stamped into the app (`[build] v0.2.0 build #N (sha)`) from the snapshot subject. | `virtual_ios.c`, `LogSummary.swift`, `tools/build/package-ipa.sh` |
 
+| #22 (queued) | `d3d12-footprint-block` (default on): BC footprints in whole 4x4 blocks with copies clamped to the real mip (Subliminal: ~2,600 Unreal "not aligned to block size" errors a session). `[gdi-early]` ml2101: a GDI object created before user32 set up win32u no longer faults on a NULL handle table (Endless Liminality / UnrealPractice hung at Starting: comctl32's DllMain ran before user32's through an import cycle). `ue.<cvar> = value` lines in a game's config are written into the Unreal game's `Saved/Config/Windows/Engine.ini` [SystemSettings] each launch (`[ue-cvars]` ml2103). | `madeira_d3d12.c`, `build/win32u-unix/{class,syscall}_ios.c`, `Library.swift` (UnrealCvars) |
+
 ## 6. Game status (21 Dec 2026)
+
+- **Subliminal, #21 log (21 Dec 19:48):** no draws skipped except pso-async in-flight
+  (L8604), no command buffer errors, the VoxelizeVS geometry pass now builds. The black
+  waterpark, grainy speckle and washed-out light are in the level
+  `EP1_WW_Pt1_MegaLights`: the game uses **MegaLights** (GenerateLightSamplesCS,
+  ShadeLightSamplesCS, DenoiserTemporal/SpatialCS, VirtualShadowMapTraceLightSamplesCS).
+  First test on #22: `ue.r.MegaLights.Allow = 0` in the game's config. If that fixes it,
+  the bug is in how a MegaLights shader converts (wave ops / stochastic sampling / its
+  denoiser) and can be chased per pass.
 
 - **Subliminal:** in game, about 30 FPS at 944x656 on the High preset (GPU bound).
   - Config: `ue-binned3-512 = 1`, `pool-split = 1`, `env.MADEIRA_X64_IMAGE_NOCOPY = 1`,
@@ -127,6 +138,13 @@ git push build $C:refs/heads/codex/pr-build-steam-rng-fix
   source resolver; `mfmp4srcsnk.dll` is absent so Wine falls back to winegstreamer's
   wg_parser) crashed once at startup (c0000005 in the exe's static init); unconfirmed
   whether the line or a race is the cause.
+- **The Complex, videos (16:54 run, #20):** without NOCOPY (NOCOPY crashes it in its static
+  init) and with `env.MADEIRA_WG_64BIT = 1`, the MF source resolver falls back to winegstreamer
+  and `[wg-parser]` opens the MP4s (H.264 1920x1080 on VideoToolbox, AAC on AudioToolbox). The
+  media session's topology loader then needs `resampledmo.dll` (missing from the farm), and
+  winegstreamer's resampler needs a PCM/float `wg_transform` (the iOS transform only does WMA
+  and H.264), so playback never starts and the UI stays white. **Next:** add resampledmo to the
+  farm + a PCM/float convert/resample path in `winegstreamer_unixlib_ios.c`.
 - **RaceRoom:** chrome_elf.dll's PartitionAlloc asks 32 GB/64 GB; config needs the
   Chromium set (section 5 of the Give-to-Claude guide) plus `env.MADEIRA_SC_PA_EXES = RRRE64.exe` (#21).
 - **Dreamcore:** works on the baseline; keep it working.

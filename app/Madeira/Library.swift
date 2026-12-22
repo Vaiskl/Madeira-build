@@ -841,6 +841,8 @@ struct LibraryEntry: Codable, Identifiable {
             if !pairs.isEmpty {
                 LogStore.shared.log("[game-cfg] " + pairs.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
             }
+            // ml2103 ue-cvars: "ue.<cvar> = value" lines -> the Unreal game's own Engine.ini
+            UnrealCvars.apply(pairs: pairs, exeCandidates: [steamProgram ?? "", windowsPath])
         } catch {
             LogStore.shared.log("[game-cfg] this game's config could not be written: \(error.localizedDescription)")
         }
@@ -7025,5 +7027,105 @@ private struct SmartPunctuationOff: UIViewRepresentable {
 extension View {
     func smartPunctuationOff() -> some View {
         background(SmartPunctuationOff().frame(width: 0, height: 0))
+    }
+}
+
+/// ml2103 ue-cvars: a game's config lines "ue.<console variable> = value" (for
+/// example "ue.r.MegaLights.Allow = 0") are written, before each launch, into the
+/// Unreal game's own user settings file
+/// C:\users\<name>\AppData\Local\<Project>\Saved\Config\Windows\Engine.ini,
+/// section [SystemSettings], which Unreal reads at start. Madeira's lines sit
+/// between two comment markers and are rewritten every launch: removing a line
+/// from the game's config removes it from Engine.ini at the next start, and the
+/// rest of the file is left as the game wrote it. <Project> comes from the
+/// program's name ("Subliminal-Win64-Shipping.exe" -> "Subliminal").
+enum UnrealCvars {
+    static let beginMarker = "; madeira ue-cvars begin: from this game's config in Madeira, rewritten at every launch"
+    static let endMarker = "; madeira ue-cvars end"
+
+    /// "Subliminal" for ".../Subliminal-Win64-Shipping.exe"; nil for a program
+    /// that is not an Unreal game's.
+    static func project(fromExe path: String) -> String? {
+        let name = path.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map(String.init) ?? ""
+        guard name.lowercased().hasSuffix(".exe"),
+              let r = name.range(of: "-Win64-", options: .caseInsensitive) else { return nil }
+        let p = String(name[..<r.lowerBound])
+        return p.isEmpty || p.contains("..") ? nil : p
+    }
+
+    /// The file's text without Madeira's block. Lines split on "\n" through
+    /// NSString, so a Windows "\r\n" file keeps its "\r"s (Swift's own split
+    /// treats "\r\n" as one Character and would not split it).
+    static func stripped(_ text: String) -> String {
+        var out: [String] = []
+        var inside = false
+        for line in text.components(separatedBy: "\n") {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t == beginMarker { inside = true; continue }
+            if inside { if t == endMarker { inside = false }; continue }
+            out.append(line)
+        }
+        return out.joined(separator: "\n")
+    }
+
+    /// `text` with exactly `cvars` in Madeira's block (none: no block), in the
+    /// file's own line endings.
+    static func merged(_ text: String, cvars: [(String, String)]) -> String {
+        var base = stripped(text)
+        guard !cvars.isEmpty else { return base }
+        let cr = text.contains("\r\n") ? "\r" : ""
+        let block = ([beginMarker] + cvars.map { "\($0.0)=\($0.1)" } + [endMarker]).map { $0 + cr }
+        var lines = base.components(separatedBy: "\n")
+        if let i = lines.firstIndex(where: {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("[SystemSettings]") == .orderedSame }) {
+            lines.insert(contentsOf: block, at: i + 1)
+            return lines.joined(separator: "\n")
+        }
+        if !base.isEmpty && !base.hasSuffix("\n") { base += cr + "\n" }
+        var tail = block
+        tail.insert("[SystemSettings]" + cr, at: 1)
+        return base + tail.joined(separator: "\n") + "\n"
+    }
+
+    static func apply(pairs: [String: String], exeCandidates: [String]) {
+        let cvars = pairs.filter { $0.key.count > 3 && $0.key.lowercased().hasPrefix("ue.") && !$0.key.contains("=") }
+            .map { (String($0.key.dropFirst(3)), $0.value) }
+            .sorted { $0.0.lowercased() < $1.0.lowercased() }
+        guard let project = exeCandidates.lazy.compactMap({ Self.project(fromExe: $0) }).first else {
+            if !cvars.isEmpty { LogStore.shared.log("[ue-cvars] ml2103 \(cvars.count) ue. line(s), but the program is not an Unreal game's (no -Win64- in its name); nothing written") }
+            return
+        }
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let users = docs.appendingPathComponent("wine/drive_c/users", isDirectory: true)
+        var written: [String] = []
+        for user in ((try? fm.contentsOfDirectory(atPath: users.path)) ?? []).sorted()
+        where user.caseInsensitiveCompare("Public") != .orderedSame {
+            let local = users.appendingPathComponent(user).appendingPathComponent("AppData/Local", isDirectory: true)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: local.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let folder = ((try? fm.contentsOfDirectory(atPath: local.path)) ?? [])
+                .first { $0.caseInsensitiveCompare(project) == .orderedSame } ?? project
+            let dir = local.appendingPathComponent(folder).appendingPathComponent("Saved/Config/Windows", isDirectory: true)
+            let file = dir.appendingPathComponent("Engine.ini")
+            let data = try? Data(contentsOf: file)
+            let utf16 = data.map { $0.count >= 2 && $0[0] == 0xFF && $0[1] == 0xFE } ?? false
+            let old = data.flatMap { String(data: $0, encoding: utf16 ? .utf16 : .utf8) ?? String(data: $0, encoding: .isoLatin1) } ?? ""
+            if data == nil && cvars.isEmpty { continue }
+            let new = merged(old, cvars: cvars)
+            if new == old { if !cvars.isEmpty { written.append("\(user) (unchanged)") }; continue }
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                guard let out = new.data(using: utf16 ? .utf16LittleEndian : .utf8) else { continue }
+                try ((utf16 ? Data([0xFF, 0xFE]) : Data()) + out).write(to: file, options: .atomic)
+                written.append(user)
+            } catch {
+                LogStore.shared.log("[ue-cvars] ml2103 \(folder)/Saved/Config/Windows/Engine.ini for \(user) could not be written: \(error.localizedDescription)")
+            }
+        }
+        if !cvars.isEmpty || !written.isEmpty {
+            LogStore.shared.log("[ue-cvars] ml2103 project=\(project) " + (cvars.isEmpty ? "block removed" : cvars.map { "\($0.0)=\($0.1)" }.joined(separator: " "))
+                + " users=" + (written.isEmpty ? "none" : written.joined(separator: ",")))
+        }
     }
 }

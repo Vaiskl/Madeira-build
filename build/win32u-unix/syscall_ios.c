@@ -49,9 +49,80 @@
 
 /* Compile upstream syscall.c with its init entry point renamed, then wrap it.
  * build.sh already maps __wine_unix_lib_init -> win32u_unix_lib_init. */
+/* ml2101 gdi-early: route these through the wrappers below (see there). */
+#define NtGdiCreateBitmap ios_gdi_early_NtGdiCreateBitmap
+#define NtGdiCreatePatternBrushInternal ios_gdi_early_NtGdiCreatePatternBrushInternal
+#define NtGdiCreateSolidBrush ios_gdi_early_NtGdiCreateSolidBrush
+#define NtGdiCreateHatchBrushInternal ios_gdi_early_NtGdiCreateHatchBrushInternal
+#define NtGdiCreatePen ios_gdi_early_NtGdiCreatePen
+#define NtGdiCreateRectRgn ios_gdi_early_NtGdiCreateRectRgn
+#define NtGdiCreateCompatibleDC ios_gdi_early_NtGdiCreateCompatibleDC
+#define NtGdiCreateCompatibleBitmap ios_gdi_early_NtGdiCreateCompatibleBitmap
 #define win32u_unix_lib_init win32u_unix_lib_init_upstream
 #include "../../wine/dlls/win32u/syscall.c"
 #undef win32u_unix_lib_init
+#undef NtGdiCreateBitmap
+#undef NtGdiCreatePatternBrushInternal
+#undef NtGdiCreateSolidBrush
+#undef NtGdiCreateHatchBrushInternal
+#undef NtGdiCreatePen
+#undef NtGdiCreateRectRgn
+#undef NtGdiCreateCompatibleDC
+#undef NtGdiCreateCompatibleBitmap
+
+/* ml2101 gdi-early: the GDI object creators a DLL's DllMain can reach before
+ * user32 has initialised win32u (class_ios.c, ios_gdi_early). The syscall table
+ * above names these wrappers; each sets GDI up if nobody has yet, then calls
+ * the real function. */
+extern void ios_gdi_early( const char *caller );
+extern HBITMAP WINAPI NtGdiCreateBitmap( INT width, INT height, UINT planes, UINT bpp, const void *bits );
+HBITMAP WINAPI ios_gdi_early_NtGdiCreateBitmap( INT width, INT height, UINT planes, UINT bpp, const void *bits )
+{
+    ios_gdi_early( "NtGdiCreateBitmap" );
+    return NtGdiCreateBitmap( width, height, planes, bpp, bits );
+}
+extern HBRUSH WINAPI NtGdiCreatePatternBrushInternal( HBITMAP hbitmap, BOOL pen, BOOL is_8x8 );
+HBRUSH WINAPI ios_gdi_early_NtGdiCreatePatternBrushInternal( HBITMAP hbitmap, BOOL pen, BOOL is_8x8 )
+{
+    ios_gdi_early( "NtGdiCreatePatternBrushInternal" );
+    return NtGdiCreatePatternBrushInternal( hbitmap, pen, is_8x8 );
+}
+extern HBRUSH WINAPI NtGdiCreateSolidBrush( COLORREF color, HBRUSH brush );
+HBRUSH WINAPI ios_gdi_early_NtGdiCreateSolidBrush( COLORREF color, HBRUSH brush )
+{
+    ios_gdi_early( "NtGdiCreateSolidBrush" );
+    return NtGdiCreateSolidBrush( color, brush );
+}
+extern HBRUSH WINAPI NtGdiCreateHatchBrushInternal( INT style, COLORREF color, BOOL pen );
+HBRUSH WINAPI ios_gdi_early_NtGdiCreateHatchBrushInternal( INT style, COLORREF color, BOOL pen )
+{
+    ios_gdi_early( "NtGdiCreateHatchBrushInternal" );
+    return NtGdiCreateHatchBrushInternal( style, color, pen );
+}
+extern HPEN WINAPI NtGdiCreatePen( INT style, INT width, COLORREF color, HBRUSH brush );
+HPEN WINAPI ios_gdi_early_NtGdiCreatePen( INT style, INT width, COLORREF color, HBRUSH brush )
+{
+    ios_gdi_early( "NtGdiCreatePen" );
+    return NtGdiCreatePen( style, width, color, brush );
+}
+extern HRGN WINAPI NtGdiCreateRectRgn( INT left, INT top, INT right, INT bottom );
+HRGN WINAPI ios_gdi_early_NtGdiCreateRectRgn( INT left, INT top, INT right, INT bottom )
+{
+    ios_gdi_early( "NtGdiCreateRectRgn" );
+    return NtGdiCreateRectRgn( left, top, right, bottom );
+}
+extern HDC WINAPI NtGdiCreateCompatibleDC( HDC hdc );
+HDC WINAPI ios_gdi_early_NtGdiCreateCompatibleDC( HDC hdc )
+{
+    ios_gdi_early( "NtGdiCreateCompatibleDC" );
+    return NtGdiCreateCompatibleDC( hdc );
+}
+extern HBITMAP WINAPI NtGdiCreateCompatibleBitmap( HDC hdc, INT width, INT height );
+HBITMAP WINAPI ios_gdi_early_NtGdiCreateCompatibleBitmap( HDC hdc, INT width, INT height )
+{
+    ios_gdi_early( "NtGdiCreateCompatibleBitmap" );
+    return NtGdiCreateCompatibleBitmap( hdc, width, height );
+}
 
 struct ios_zero_bits_entry
 {
