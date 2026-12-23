@@ -1,6 +1,6 @@
 MADEIRA HELP GUIDE FOR CLAUDE
 Give this file to Claude together with your log and your cfg.
-Updated 2026-11-02.
+Updated 2026-12-23.
 
 ==========================================================================
 0. FOR THE PERSON
@@ -127,6 +127,16 @@ Compatibility page:
   (GameAssembly.dll); On fixes some loading crashes.
 - CPU cores reported, Large memory reservations (64 GB+ requests),
   Wine's C++ runtime instead of the game's.
+Quick fixes page: one switch per known fix; each adds its lines to the
+game's config under "# quick fix: <title>". Prefer telling the person
+which switch to turn on over pasting lines: memory (More code memory =
+pool-split, Run game code in place = NOCOPY, swap), Unreal (allocator
+fix, MegaLights off, Lumen off, Virtual shadow maps off, Volumetric fog
+off, Build shaders in the background, 75% resolution), Videos in 64-bit
+games (MADEIRA_WG_64BIT), audio crackle, launcher waits, .NET, Java.
+Unreal games: "ue.<console variable> = value" lines in the game's config
+are written into the game's own Saved\Config\Windows\Engine.ini
+[SystemSettings] at every launch (log: [ue-cvars]).
 Steam page: Smaller JIT pool for Dock, One-time installs (Run / Skip;
 Skip fixes a hang on the .NET 3.5 web installer), Steam starts (pick the
 exe Steam launches), game version (betas), Steam Cloud.

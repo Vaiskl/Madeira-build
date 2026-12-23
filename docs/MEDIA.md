@@ -26,10 +26,11 @@ Foundation source) is refused as before unless `MADEIRA_WG_64BIT=1`.
 
 | File | What it is |
 |---|---|
-| `build/ntdll-unix/winegstreamer_unixlib_ios.c` | Both unix call tables (entry for entry with `dlls/winegstreamer/unixlib.h`), the wow64 thunks, and the `wg_transform` subset `wma_decoder.c` uses, on libavcodec: WMA v1/v2/Pro/Lossless and XMA1/2, plus H.264 video for 64-bit callers (next row). Other transforms (AAC, WMV, resampler, colour converter) are refused at create, and `wg_muxer` returns `STATUS_NOT_IMPLEMENTED`. |
+| `build/ntdll-unix/winegstreamer_unixlib_ios.c` | Both unix call tables (entry for entry with `dlls/winegstreamer/unixlib.h`), the wow64 thunks, and the `wg_transform` subset `wma_decoder.c` uses, on libavcodec: WMA v1/v2/Pro/Lossless and XMA1/2, plus H.264 video for 64-bit callers (next row). PCM/float conversion (the resampler; row below) too. Other transforms (AAC, WMV, colour converter) are refused at create, and `wg_muxer` returns `STATUS_NOT_IMPLEMENTED`. |
 | `build/ntdll-unix/wg_parser_av_ios.c` | The `wg_parser` core, `#include`d by the file above: the PE read thread's pull protocol as an AVIOContext, libavformat demux (mp3, wav, mov), MPEG audio / PCM decode through libavcodec + libswresample, a packet queue, B-frame reordering, keyframe seek with exact trim, and conversion to the formats `quartz_parser.c` / `media_source.c` ask for. |
 | `build/ntdll-unix/wg_parser_apple_ios.c` | H.264/HEVC on VideoToolbox (NV12 out) and AAC on an AudioToolbox AudioConverter (float PCM out). Its own translation unit with no Wine or FFmpeg header. |
 | `build/ntdll-unix/wg_transform_h264_ios.c` | The H.264 `wg_transform` behind the Microsoft H.264 decoder MFT (`CLSID_CMSH264DecoderMFT`: `msmpeg2vdec.dll`, now in the ARM64EC farm, creates winegstreamer's `wg_h264_decoder`). Unreal's ElectraPlayer feeds it Annex-B access units itself, so without it every video surface stayed white (The Complex: Expedition). Splits NAL units, builds the avcC from the in-band SPS/PPS, decodes on the VideoToolbox backend above, holds pictures for B-frame reordering (none for Baseline, 4 otherwise) and hands them out in presentation order as NV12, I420/IYUV or YV12, 16-aligned like Windows' decoder (1920x1088 with a 1920x1080 display aperture, announced with one `MF_E_TRANSFORM_STREAM_CHANGE`). 64-bit processes only: the wow64 thunks still go straight to the WMA transform. |
+| `build/ntdll-unix/wg_transform_pcm_ios.c` | The PCM/float `wg_transform` behind Media Foundation's audio resampler (`CLSID_CResamplerMediaObject`: `resampledmo.dll`, now in the ARM64EC farm, creates winegstreamer's resampler). The topology loader inserts it whenever a decoder's output and the renderer's format differ; without it The Complex: Expedition's media session failed on the audio branch after its MP4s opened, so the menu video stayed white. libswresample converts sample format (u8/s16/s24/s32, f32/f64), channel layout (from `dwChannelMask`) and rate; 24-bit packed is widened to s32 and narrowed back by hand. Output pts = first input pts + frames sent. 64-bit processes only, like the H.264 transform. |
 | `build/ntdll-unix/wg_parser_backend_ios.h` | The contract between the core and a decoder backend; plain C types only, so the host test can supply stub backends. |
 | `build/ffmpeg/build.sh` | FFmpeg 7.1.5, pinned by SHA-256, LGPL-only configuration. |
 
@@ -56,10 +57,11 @@ Environment variables (`env.NAME = value` in `madeira.cfg`):
 | `MADEIRA_WG_VIDEO` | on | `0`: MP3/WAV only; an MP4/MOV is refused at connect. |
 | `MADEIRA_WG_VIDEO_FORMAT` | `nv12` | Native format a video stream reports: `nv12`, `i420`, `yv12`, `yuy2`, `rgb32`, `argb32` or `abgr32`. |
 | `MADEIRA_WG_H264` | on | `0`: the H.264 decoder MFT is refused at create again (Media Foundation video stays undecoded, as before). |
+| `MADEIRA_WG_PCM` | on | `0`: the PCM/float converter (Media Foundation's resampler) is refused at create again. |
 | `MADEIRA_WMA_SEARCH` | on | `0`: keep the WMA v1/v2 decoder at the bit rate and flags it opened with; no search over other candidates when a bit-reservoir stream fails. A packet that fails is concealed with silence of its length and the next one is decoded as usual. (An xWMA stream still opens at the rate libavformat's xWMA table normalises to.) |
 | `MADEIRA_WMA_DUMP` | off | Set: write each WMA decoder's input to `wma-dump-<n>.bin` in the Documents folder, for reproducing a decode failure on a host. |
 
-Log tags: `[wma]` for the decoder, `[wg-parser]` for the parser, `[h264t]` for the H.264 transform (48 lines); both are
+Log tags: `[wma]` for the decoder, `[wg-parser]` for the parser, `[h264t]` for the H.264 transform (48 lines), `[pcmt]` for the PCM converter (32 lines); both are
 rate-limited per process (`MADEIRA_DIAG=1` lifts the `[wma]` cap).
 
 ## Tests
@@ -73,6 +75,11 @@ rate-limited per process (`MADEIRA_DIAG=1` lifts the `[wma]` cap).
   with a stub decoder under ASan/UBSan and checks NAL splitting, avcC,
   reordering, the aligned stream change, NV12/I420 copies, drain/flush and
   the kill switch; and that `msmpeg2vdec` ships in the farm.
+- `tests/host/check-wg-pcm.py` (Linux, needs `libswresample-dev`): builds the
+  PCM converter with winegstreamer's real audio helpers under ASan/UBSan and
+  checks rate/format/layout conversion, 24-bit, pts, the not-accepting
+  protocol, frame-whole reads, flush, output types and the refusals; and that
+  `resampledmo` ships in the farm.
 - `tests/host/check-wma-decoder.py` (Linux or macOS, needs a configured
   Wine tree for the generated headers): compiles the production
   `winegstreamer_unixlib_ios.c` under ASan/UBSan against a host FFmpeg built

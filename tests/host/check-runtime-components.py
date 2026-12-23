@@ -172,7 +172,7 @@ class RuntimeTests(unittest.TestCase):
         targets.ROOT = self.root
         self.write('tools/build/runtime-components.json',
                    (ROOT / 'tools/build/runtime-components.json').read_bytes())
-        for name in ['ntdll', 'kernelbase', 'explorerframe', 'wow64', 'wow64win', 'gamingtcui', 'msmpeg2vdec', 'mfplay']:
+        for name in ['ntdll', 'kernelbase', 'explorerframe', 'wow64', 'wow64win', 'gamingtcui', 'msmpeg2vdec', 'mfplay', 'resampledmo']:
             self.write(f'wine/dlls/{name}/Makefile.in', f'MODULE = {name}.dll\n'.encode())
         (self.root / 'app/Madeira/arm64ec-windows/explorerframe.dll').unlink()
         self.assertIn(('dlls/explorerframe/arm64ec-windows/explorerframe.dll',

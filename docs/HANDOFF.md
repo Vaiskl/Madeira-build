@@ -110,6 +110,13 @@ git push build $C:refs/heads/codex/pr-build-steam-rng-fix
 
 | #22 (queued) | `d3d12-footprint-block` (default on): BC footprints in whole 4x4 blocks with copies clamped to the real mip (Subliminal: ~2,600 Unreal "not aligned to block size" errors a session). `[gdi-early]` ml2101: a GDI object created before user32 set up win32u no longer faults on a NULL handle table (Endless Liminality / UnrealPractice hung at Starting: comctl32's DllMain ran before user32's through an import cycle). `ue.<cvar> = value` lines in a game's config are written into the Unreal game's `Saved/Config/Windows/Engine.ini` [SystemSettings] each launch (`[ue-cvars]` ml2103). | `madeira_d3d12.c`, `build/win32u-unix/{class,syscall}_ios.c`, `Library.swift` (UnrealCvars) |
 
+## 5b. Performance branch
+
+`codex/perf-m4` (branched from this one) holds the performance project: docs/PERF.md
+there has the Subliminal baseline profile, ranked bottlenecks and per-switch
+estimates; `tools/perf/profile_log.py` compares two sessions' logs. Its switches
+are opt-in Quick fixes. Not in the #22 build.
+
 ## 6. Game status (21 Dec 2026)
 
 - **Subliminal, #21 log (21 Dec 19:48):** no draws skipped except pso-async in-flight

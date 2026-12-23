@@ -2036,6 +2036,8 @@ static NTSTATUS transform_set_output_type( wg_transform_t handle, const struct w
 
 /* MADEIRA h264t: the H.264 decoder transform (Unreal's media player), see its header. */
 #include "wg_transform_h264_ios.c"
+/* MADEIRA pcmt: PCM/float convert + resample (Media Foundation's resampler), see its header. */
+#include "wg_transform_pcm_ios.c"
 
 /***********************************************************************
  *           the unix call entries
@@ -2059,13 +2061,20 @@ static NTSTATUS wma_not_implemented( void *args )
 static NTSTATUS wma_transform_create( void *args )
 {
     struct wg_transform_create_params *params = args;
+    struct pcmt_side probe;
     if (h264t_video_format( &params->input_type )) return h264t_create( params );   /* h264t */
+    if (pcmt_parse( &params->input_type, &probe ))                                    /* pcmt */
+    {
+        av_channel_layout_uninit( &probe.layout );
+        return pcmt_create( params );
+    }
     return transform_create( args );
 }
 
 static NTSTATUS wma_transform_destroy( void *args )
 {
     if (h264t_get( *(wg_transform_t *)args )) return h264t_destroy( *(wg_transform_t *)args );
+    if (pcmt_get( *(wg_transform_t *)args )) return pcmt_destroy( *(wg_transform_t *)args );
     return transform_destroy( *(wg_transform_t *)args );
 }
 
@@ -2073,6 +2082,7 @@ static NTSTATUS wma_transform_get_output_type( void *args )
 {
     struct wg_transform_get_output_type_params *params = args;
     if (h264t_get( params->transform )) return h264t_get_output_type( params->transform, &params->media_type );
+    if (pcmt_get( params->transform )) return pcmt_get_output_type( params->transform, &params->media_type );
     return transform_get_output_type( params->transform, &params->media_type );
 }
 
@@ -2080,6 +2090,7 @@ static NTSTATUS wma_transform_set_output_type( void *args )
 {
     struct wg_transform_set_output_type_params *params = args;
     if (h264t_get( params->transform )) return h264t_set_output_type( params->transform, &params->media_type );
+    if (pcmt_get( params->transform )) return pcmt_set_output_type( params->transform, &params->media_type );
     return transform_set_output_type( params->transform, &params->media_type );
 }
 
@@ -2090,6 +2101,7 @@ static NTSTATUS wma_transform_push_data( void *args )
 
     if (!sample) return STATUS_INVALID_PARAMETER;
     if (h264t_get( params->transform )) return h264t_push_data( params->transform, sample, &params->result );
+    if (pcmt_get( params->transform )) return pcmt_push_data( params->transform, sample, &params->result );
     return transform_push_data( params->transform, sample,
                                 (const void *)(UINT_PTR)sample->data, &params->result );
 }
@@ -2101,6 +2113,7 @@ static NTSTATUS wma_transform_read_data( void *args )
 
     if (!sample) return STATUS_INVALID_PARAMETER;
     if (h264t_get( params->transform )) return h264t_read_data( params->transform, sample, &params->result );
+    if (pcmt_get( params->transform )) return pcmt_read_data( params->transform, sample, &params->result );
     return transform_read_data( params->transform, sample,
                                 (void *)(UINT_PTR)sample->data, &params->result );
 }
@@ -2111,6 +2124,7 @@ static NTSTATUS wma_transform_get_status( void *args )
     struct wma_transform *transform;
 
     if (h264t_get( params->transform )) return h264t_get_status( params->transform, &params->accepts_input );
+    if (pcmt_get( params->transform )) return pcmt_get_status( params->transform, &params->accepts_input );
     transform = get_transform( params->transform );
 
     if (!transform) return STATUS_INVALID_HANDLE;
@@ -2126,6 +2140,7 @@ static NTSTATUS wma_transform_drain( void *args )
     NTSTATUS status;
 
     if (h264t_get( *(wg_transform_t *)args )) return h264t_drain( *(wg_transform_t *)args );
+    if (pcmt_get( *(wg_transform_t *)args )) return pcmt_drain( *(wg_transform_t *)args );
     transform = get_transform( *(wg_transform_t *)args );
 
     if (!transform) return STATUS_INVALID_HANDLE;
@@ -2158,6 +2173,7 @@ static NTSTATUS wma_transform_flush( void *args )
     struct wma_transform *transform;
 
     if (h264t_get( *(wg_transform_t *)args )) return h264t_flush( *(wg_transform_t *)args );
+    if (pcmt_get( *(wg_transform_t *)args )) return pcmt_flush( *(wg_transform_t *)args );
     transform = get_transform( *(wg_transform_t *)args );
 
     if (!transform) return STATUS_INVALID_HANDLE;

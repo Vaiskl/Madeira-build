@@ -4100,13 +4100,14 @@ struct LibraryDetail: View {
     }
     /// The pages the details page links to (iOS Settings style), each with its own Form.
     enum Page: Hashable {
-        case display, controls, launch, compatibility, steam, cloud, achievements, gog, itch, library, iniFiles, advanced
+        case display, controls, launch, compatibility, quickFixes, steam, cloud, achievements, gog, itch, library, iniFiles, advanced
         var title: String {
             switch self {
             case .display: return "Display"
             case .controls: return "Controls"
             case .launch: return "Launch"
             case .compatibility: return "Compatibility"
+            case .quickFixes: return "Quick fixes"
             case .steam: return "Steam"
             case .cloud: return "Steam Cloud"
             case .workshop: return "Steam Workshop"
@@ -4124,6 +4125,7 @@ struct LibraryDetail: View {
             case .controls: return "gamecontroller"
             case .launch: return "terminal"
             case .compatibility: return "cpu"
+            case .quickFixes: return "wand.and.stars"
             case .steam: return "shippingbox"
             case .cloud: return "icloud"
             case .workshop: return "square.stack.3d.up"
@@ -4146,7 +4148,7 @@ struct LibraryDetail: View {
         let steam: [Page] = entry.steamAppID == nil ? (entry.gogProductID != nil ? [.gog] : entry.itchGameID != nil ? [.itch] : [])
             : (SteamOwnedLibrary.cloudEnabled ? [.steam, .cloud, .achievements] : [.steam, .achievements])
                 + (SteamOwnedLibrary.workshopEnabled && Self.showsWorkshop(entry.steamAppID) ? [.workshop] : [])
-        let tuning: [Page] = launch ? [.display, .controls, .launch, .compatibility] : [.display, .controls, .compatibility]
+        let tuning: [Page] = launch ? [.display, .controls, .launch, .compatibility, .quickFixes] : [.display, .controls, .compatibility, .quickFixes]
         let more: [Page] = entry.desktop == true ? [.advanced] : [.library, .iniFiles, .advanced]
         return [tuning, steam, more].filter { !$0.isEmpty }
     }
@@ -4164,6 +4166,9 @@ struct LibraryDetail: View {
         case .launch: return entry.usesLaunchOptions ? (entry.runsInDesktop ? L("Wine desktop") : L("Directly")) : nil
         case .steam: return entry.startsSteamGameDirectly ? "The game" : "Madeira Dock"
         case .advanced: return Self.configSummary(bcd.configText)   // madeira-bcd: the game's own config file
+        case .quickFixes:
+            let on = QuickFixes.available(for: entry).filter { QuickFixes.isOn($0, in: bcd.configText) }.count
+            return on == 0 ? nil : on == 1 ? "1 on" : "\(on) on"
         case .iniFiles:
             let count = GameIniFiles.files(entry.windowsPath).count
             return count == 0 ? nil : count == 1 ? "1 file" : "\(count) files"
@@ -4178,6 +4183,7 @@ struct LibraryDetail: View {
             case .controls: controlsPage
             case .launch: launchPage
             case .compatibility: compatibilityPage
+            case .quickFixes: quickFixesPage
             case .steam: steamPage
             case .cloud: if let appID = entry.steamAppID { SteamCloudSection(appID: appID) }
             case .workshop:
@@ -4395,6 +4401,26 @@ struct LibraryDetail: View {
             }
         } header: { Text("Compatibility & performance") } footer: {
             Text("Applies at the next launch.")
+        }
+    }
+    /// ml2104 quick fixes: switches that add or remove known config lines in this
+    /// game's own config (QuickFixes below), for trying fixes without typing them.
+    @ViewBuilder private var quickFixesPage: some View {
+        let fixes = QuickFixes.available(for: entry)
+        ForEach(QuickFixes.groups.filter { g in fixes.contains { $0.group == g } }, id: \.self) { group in
+            Section {
+                ForEach(fixes.filter { $0.group == group }) { fix in
+                    Toggle(isOn: Binding(get: { QuickFixes.isOn(fix, in: bcd.configText) }, set: { on in
+                        let text = QuickFixes.set(fix, on: on, in: bcd.configText)
+                        bcd.configText = text
+                        GameProfile(windowsPath: entry.windowsPath).text = text
+                    })) {
+                        compatLabel(fix.title, fix.note)
+                    }
+                }
+            } header: { Text(group) } footer: {
+                if group == QuickFixes.groups.last { Text("Each switch adds its lines to this game's config (Advanced › This game's config) and applies at the next launch. Try one at a time.") }
+            }
         }
     }
     private func compatLabel(_ title: String, _ note: String) -> some View {
@@ -7127,5 +7153,137 @@ enum UnrealCvars {
             LogStore.shared.log("[ue-cvars] ml2103 project=\(project) " + (cvars.isEmpty ? "block removed" : cvars.map { "\($0.0)=\($0.1)" }.joined(separator: " "))
                 + " users=" + (written.isEmpty ? "none" : written.joined(separator: ",")))
         }
+    }
+}
+
+/// ml2104 quick fixes: one switch per known fix, on the game's Quick fixes page.
+/// A switch is on when every one of its lines is the effective value in the game's
+/// config (last line wins, MadeiraConfig.parse); turning it on removes any other
+/// line for those keys and appends its own under "# quick fix: <title>"; turning
+/// it off removes its lines and that comment.
+struct QuickFix: Identifiable {
+    let id: String
+    let group: String
+    let title: String
+    let note: String
+    let lines: [(String, String)]
+    var unrealOnly = false
+    var bits: Int? = nil       // nil: any; 32 or 64: only for games of that bitness
+}
+
+enum QuickFixes {
+    static let groups = ["Memory", "Unreal Engine: compatibility", "Unreal Engine: speed", "Graphics", "Video and audio", "Starting the game"]
+
+    static let all: [QuickFix] = [
+        QuickFix(id: "pool-split", group: "Memory", title: "More code memory",
+                 note: "Joins the memory above the main thread's stack. The first thing to try when a game runs out of memory while loading.",
+                 lines: [("pool-split", "1")], bits: 64),
+        QuickFix(id: "nocopy", group: "Memory", title: "Run game code in place",
+                 note: "Frees hundreds of MB. Crashes some games at start (The Complex: Expedition); turn it off again if it does.",
+                 lines: [("env.MADEIRA_X64_IMAGE_NOCOPY", "1")], bits: 64),
+        QuickFix(id: "pool-mid", group: "Memory", title: "Fit code memory more tightly",
+                 note: "When a game still runs out of code memory with the two switches above.",
+                 lines: [("pool-mid", "1"), ("pool-page-fit", "1")], bits: 64),
+        QuickFix(id: "oversize", group: "Memory", title: "Allow huge memory reservations",
+                 note: "For games that reserve far more memory than they use.",
+                 lines: [("oversize-reserve", "1")], bits: 64),
+        QuickFix(id: "swap", group: "Memory", title: "Swap to storage",
+                 note: "For big worlds that close while loading (iPadOS closes apps that use about 8 GB). Loads slower.",
+                 lines: [("swap-mb", "4096"), ("swap-mode", "2"), ("env.MADEIRA_SWAP_MIN_KB", "64"), ("swap-images", "1")]),
+        QuickFix(id: "steam-dll", group: "Memory", title: "Room for Steam's DLL",
+                 note: "When steamclient64.dll fails to load late, out of memory.",
+                 lines: [("env.MADEIRA_POOL_HEAD_RESERVE_MB", "192")], bits: 64),
+
+        QuickFix(id: "binned3", group: "Unreal Engine: compatibility", title: "Unreal 5 memory allocator fix",
+                 note: "Shrinks Unreal 5's 48 GB allocator reservation to 24 GB. Madeira finds the spots by itself in most games; this forces it.",
+                 lines: [("ue-binned3-512", "1")], unrealOnly: true, bits: 64),
+        QuickFix(id: "megalights", group: "Unreal Engine: compatibility", title: "MegaLights off",
+                 note: "Unreal's newest light system. Try it for black areas or grainy speckle in lit scenes.",
+                 lines: [("ue.r.MegaLights.Allow", "0")], unrealOnly: true),
+        QuickFix(id: "lumen", group: "Unreal Engine: compatibility", title: "Lumen off (screen-space lighting)",
+                 note: "For blotchy, flickering or black indirect light and reflections. Darker corners, often faster.",
+                 lines: [("ue.r.DynamicGlobalIlluminationMethod", "2"), ("ue.r.ReflectionMethod", "2")], unrealOnly: true),
+        QuickFix(id: "vsm", group: "Unreal Engine: compatibility", title: "Virtual shadow maps off",
+                 note: "For missing, blocky or wedge-shaped shadows. Uses classic shadow maps instead.",
+                 lines: [("ue.r.Shadow.Virtual.Enable", "0")], unrealOnly: true),
+        QuickFix(id: "volfog", group: "Unreal Engine: compatibility", title: "Volumetric fog off",
+                 note: "For coloured or flickering fog.",
+                 lines: [("ue.r.VolumetricFog", "0")], unrealOnly: true),
+        QuickFix(id: "pso-async", group: "Unreal Engine: compatibility", title: "Build shaders in the background",
+                 note: "Fewer stutters when new things appear; for a moment they can be missing.",
+                 lines: [("pso-async", "1")]),
+
+        QuickFix(id: "res75", group: "Unreal Engine: speed", title: "Render at 75% resolution",
+                 note: "About a third more frame rate in GPU-bound scenes; slightly softer.",
+                 lines: [("ue.r.ScreenPercentage", "75")], unrealOnly: true),
+        QuickFix(id: "motionblur", group: "Unreal Engine: speed", title: "Motion blur off",
+                 note: "Sharper motion and a few percent faster.",
+                 lines: [("ue.r.MotionBlurQuality", "0")], unrealOnly: true),
+        QuickFix(id: "ao", group: "Unreal Engine: speed", title: "Ambient occlusion off",
+                 note: "Removes screen-space shading in corners. A few percent faster.",
+                 lines: [("ue.r.AmbientOcclusionLevels", "0")], unrealOnly: true),
+        QuickFix(id: "bloom", group: "Unreal Engine: speed", title: "Fewer post effects",
+                 note: "Turns off lens flares and depth of field.",
+                 lines: [("ue.r.LensFlareQuality", "0"), ("ue.r.DepthOfFieldQuality", "0")], unrealOnly: true),
+
+        QuickFix(id: "typed-uav", group: "Graphics", title: "Report typed UAV loads (Direct3D 12)",
+                 note: "For Direct3D 12 games that refuse to start or draw some effects wrong. Off by default because it is not proven safe for every game.",
+                 lines: [("d3d12-typed-uav-load", "1")]),
+        QuickFix(id: "footprint", group: "Graphics", title: "Old compressed-texture copies (Direct3D 12)",
+                 note: "Only if distant textures look wrong since build #22.",
+                 lines: [("d3d12-footprint-block", "0")]),
+
+        QuickFix(id: "wg64", group: "Video and audio", title: "Videos in 64-bit games",
+                 note: "Plays MP4 videos through Windows' media system (white or black video screens, The Complex). Experimental.",
+                 lines: [("env.MADEIRA_WG_64BIT", "1")], bits: 64),
+        QuickFix(id: "audio-lead", group: "Video and audio", title: "Audio crackle fix",
+                 note: "Gives the sound card more time. Slightly more audio delay.",
+                 lines: [("env.MADEIRA_AUDIO_LEAD_MS", "150")]),
+
+        QuickFix(id: "wait-children", group: "Starting the game", title: "Wait for the game a launcher starts",
+                 note: "When the session closes right after a launcher starts the real game.",
+                 lines: [("env.MADEIRA_WAIT_CHILDREN", "1")]),
+        QuickFix(id: "window-size", group: "Starting the game", title: "Resize the game's window to the chosen resolution",
+                 note: "For a game that stays in a small window.",
+                 lines: [("env.MADEIRA_DIRECT_WINDOW_SIZE", "1")]),
+        QuickFix(id: "mono-rwx", group: "Starting the game", title: "Old Unity / Mono fix",
+                 note: "For 32-bit Unity games that loop or crash in Mono.",
+                 lines: [("env.MADEIRA_WOW_RWX_PLAIN", "1")], bits: 32),
+        QuickFix(id: "dotnet", group: "Starting the game", title: ".NET 7 or newer",
+                 note: "For games that ship coreclr.dll and close at start.",
+                 lines: [("env.DOTNET_GCRegionRange", "400000000"), ("env.DOTNET_EnableWriteXorExecute", "0")]),
+        QuickFix(id: "java", group: "Starting the game", title: "Java games",
+                 note: "Java's default memory manager needs terabytes; this picks one that fits.",
+                 lines: [("env._JAVA_OPTIONS", "-XX:-UseZGC -XX:+UseG1GC")]),
+    ]
+
+    /// The fixes this game's page offers: Unreal ones only for an Unreal game
+    /// (its program is named <Project>-Win64-*.exe), bitness ones only for theirs.
+    static func available(for entry: LibraryEntry) -> [QuickFix] {
+        let unreal = [entry.steamProgram ?? "", entry.windowsPath].contains { UnrealCvars.project(fromExe: $0) != nil }
+        return all.filter { (!$0.unrealOnly || unreal) && ($0.bits == nil || $0.bits == entry.bits) }
+    }
+
+    static func isOn(_ fix: QuickFix, in text: String) -> Bool {
+        let pairs = MadeiraConfig.parse(text)
+        return fix.lines.allSatisfy { pairs[$0.0] == $0.1 }
+    }
+
+    private static func key(of line: String) -> String? {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard !t.hasPrefix("#"), let eq = t.firstIndex(of: "=") else { return nil }
+        let k = t[..<eq].trimmingCharacters(in: .whitespaces)
+        return k.isEmpty ? nil : k
+    }
+
+    static func set(_ fix: QuickFix, on: Bool, in text: String) -> String {
+        let keys = Set(fix.lines.map { $0.0 })
+        let marker = "# quick fix: \(fix.title)"
+        var lines = text.components(separatedBy: "\n").filter {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines) != marker && !(key(of: $0).map(keys.contains) ?? false)
+        }
+        while let last = lines.last, last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lines.removeLast() }
+        if on { lines += [marker] + fix.lines.map { "\($0.0) = \($0.1)" } }
+        return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
     }
 }

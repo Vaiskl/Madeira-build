@@ -78,7 +78,8 @@
       "arm64ec-windows/tftrace-x64.dll",
       "arm64ec-windows/gamingtcui.dll",
       "arm64ec-windows/msmpeg2vdec.dll",
-      "arm64ec-windows/mfplay.dll"
+      "arm64ec-windows/mfplay.dll",
+      "arm64ec-windows/resampledmo.dll"
     ],
     "prebuilt": [
       "aarch64-windows/child-test.exe",
