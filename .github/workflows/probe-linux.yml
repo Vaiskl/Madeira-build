@@ -1,0 +1,12 @@
+name: Linux probe
+on:
+  push:
+    branches: [codex/runner-probe-linux]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: uname -a
